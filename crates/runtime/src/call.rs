@@ -43,7 +43,7 @@ pub struct QjsCallContext {
     transfers: SmallVec<[(usize, ImportedResourceTransfer); 4]>,
     /// Group assigned to subsequently lowered owned resources.
     transfer_group: usize,
-    /// Imported resource borrows to drop when this context is dropped.
+    /// Imported resource borrows lent to this call, released before it returns.
     borrows: SmallVec<[BorrowedResource; 4]>,
 }
 
@@ -55,6 +55,11 @@ impl QjsCallContext {
                 transfer.commit();
             }
         }
+    }
+
+    /// Release the borrows lent to this call, which a sync export must do before it returns.
+    pub(crate) fn release_borrows(&mut self) {
+        self.borrows.clear();
     }
 
     /// Push a stream element, grouping its owned transfers by element index.

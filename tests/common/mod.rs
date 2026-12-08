@@ -68,6 +68,7 @@ pub struct TestCase {
     env_vars: Vec<(String, String)>,
     stdin: Option<String>,
     expectations: Vec<Expectation>,
+    runtime: Runtime<'static>,
 }
 
 impl TestCase {
@@ -81,7 +82,14 @@ impl TestCase {
             env_vars: Vec::new(),
             stdin: None,
             expectations: Vec::new(),
+            runtime: Runtime::Default,
         }
+    }
+
+    /// Embed this built-in runtime instead of the default one.
+    pub fn runtime(mut self, runtime: Runtime<'static>) -> Self {
+        self.runtime = runtime;
+        self
     }
 
     /// Set inline WIT source (written to a temp file).
@@ -188,7 +196,7 @@ impl TestCase {
             world_name: self.world_name.as_deref(),
             stub_wasi: self.stub_wasi,
             disable_gc: false,
-            runtime: Runtime::Default,
+            runtime: self.runtime,
         };
 
         componentize_qjs::componentize(&opts).await
