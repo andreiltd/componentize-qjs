@@ -57,9 +57,14 @@ impl QjsCallContext {
         }
     }
 
-    /// Release the borrows lent to this call, which a sync export must do before it returns.
-    pub(crate) fn release_borrows(&mut self) {
-        self.borrows.clear();
+    /// End incoming borrows once there are no more JS result values to lower.
+    ///
+    /// An aggregate pop can push fields back onto the stack. Arrays and map
+    /// iterators stay there until all their elements have been lowered.
+    pub(crate) fn release_borrows_if_lowered(&mut self) {
+        if self.stack.is_empty() {
+            self.borrows.clear();
+        }
     }
 
     /// Push a stream element, grouping its owned transfers by element index.
@@ -118,14 +123,27 @@ impl QjsCallContext {
             .transpose()
     }
 
-    /// Pop a value, restore it in the active JS context, and transform it.
-    fn pop_with<R: 'static>(&mut self, f: impl FnOnce(Value<'_>) -> R) -> R {
+    /// Lower the top value, keeping borrows live through any getters or nested values.
+    fn lower_top<R: 'static>(
+        &mut self,
+        lower: impl for<'js> FnOnce(&mut Self, &rquickjs::Ctx<'js>, Value<'js>) -> R,
+    ) -> R {
         let persistent = self.pop_persistent();
+        let result = with_ctx(|ctx| lower(self, ctx, persistent.restore(ctx).unwrap()));
 
-        with_ctx(|ctx| {
-            let v = persistent.restore(ctx).unwrap();
-            f(v)
-        })
+        self.release_borrows_if_lowered();
+        result
+    }
+
+    /// Lower a value that does not need to push child values or retain guards.
+    fn pop_with<R: 'static>(&mut self, f: impl FnOnce(Value<'_>) -> R) -> R {
+        self.lower_top(|_, _, value| f(value))
+    }
+
+    /// Finish a copied list or an exhausted iterator without restoring its JS value.
+    fn discard_lowered(&mut self) {
+        self.pop_persistent();
+        self.release_borrows_if_lowered();
     }
 
     /// Create a value in the active JS context and retain it on the stack.
@@ -253,12 +271,7 @@ impl Call for QjsCallContext {
     }
 
     fn pop_string(&mut self) -> &str {
-        let persistent = self.stack.pop().expect("stack underflow");
-        let s = with_ctx(|ctx| {
-            let val = persistent.restore(ctx).unwrap();
-            val.get::<String>().expect("expected string")
-        });
-
+        let s = self.pop_with(|val| val.get::<String>().expect("expected string"));
         self.temp_strings.push(s);
         self.temp_strings.last().unwrap()
     }
@@ -289,7 +302,7 @@ impl Call for QjsCallContext {
             if layout.size() > 0 {
                 self.deferred_deallocs.push((ptr, layout));
             }
-            self.stack.pop();
+            self.discard_lowered();
             (ptr.cast_const(), count)
         })
     }
@@ -321,14 +334,11 @@ impl Call for QjsCallContext {
 
     fn pop_list_iter(&mut self, _ty: List) {
         self.iter_stack.pop().expect("iter_stack underflow");
-        self.stack.pop().expect("stack underflow");
+        self.discard_lowered();
     }
 
     fn pop_map(&mut self, _ty: Map) -> usize {
-        let persistent = self.stack.pop().expect("stack underflow");
-
-        with_ctx(|ctx| {
-            let value = persistent.restore(ctx).unwrap();
+        self.lower_top(|cx, ctx, value| {
             let map = value.as_object().expect("expected Map");
             let constructor: Constructor = ctx.globals().get("Map").expect("Map not found");
             assert!(map.is_instance_of(&constructor), "expected Map");
@@ -338,7 +348,7 @@ impl Call for QjsCallContext {
             let iterator: Value = entries
                 .call((This(map.clone()),))
                 .expect("failed to create Map iterator");
-            self.stack.push(Persistent::save(ctx, iterator));
+            cx.push_value(ctx, iterator);
             len
         })
     }
@@ -363,38 +373,33 @@ impl Call for QjsCallContext {
     }
 
     fn pop_map_iter(&mut self, _ty: Map) {
-        self.stack.pop().expect("stack underflow");
+        self.discard_lowered();
     }
 
     fn pop_option(&mut self, ty: WitOption) -> u32 {
-        let persistent = self.stack.pop().expect("stack underflow");
-
-        with_ctx(|ctx| {
-            let val = persistent.restore(ctx).unwrap();
-
+        self.lower_top(|cx, ctx, val| {
             if option_is_nested(ty) {
                 // Nested option: { tag: "some", val } | { tag: "none" }.
                 let (discriminant, payload) =
                     decode_tagged(ctx, val, "nested option", [("none", false), ("some", true)])
                         .catch(ctx)
                         .expect("invalid nested option");
+
                 if let Some(inner) = payload {
-                    self.stack.push(Persistent::save(ctx, inner));
+                    cx.push_value(ctx, inner);
                 }
                 u32::try_from(discriminant).expect("nested option discriminant overflow")
             } else if val.is_null() || val.is_undefined() {
                 0
             } else {
-                self.stack.push(Persistent::save(ctx, val));
+                cx.push_value(ctx, val);
                 1
             }
         })
     }
 
     fn pop_result(&mut self, ty: WitResult) -> u32 {
-        let persistent = self.stack.pop().expect("stack underflow");
-        with_ctx(|ctx| {
-            let val = persistent.restore(ctx).unwrap();
+        self.lower_top(|cx, ctx, val| {
             let (discriminant, payload) = decode_tagged(
                 ctx,
                 val,
@@ -403,17 +408,16 @@ impl Call for QjsCallContext {
             )
             .catch(ctx)
             .expect("invalid result");
+
             if let Some(inner) = payload {
-                self.stack.push(Persistent::save(ctx, inner));
+                cx.push_value(ctx, inner);
             }
             u32::try_from(discriminant).expect("result discriminant overflow")
         })
     }
 
     fn pop_variant(&mut self, ty: Variant) -> u32 {
-        let persistent = self.stack.pop().expect("stack underflow");
-        with_ctx(|ctx| {
-            let val = persistent.restore(ctx).unwrap();
+        self.lower_top(|cx, ctx, val| {
             let cases = ty
                 .cases()
                 .map(|(name, payload_ty)| (name, payload_ty.is_some()));
@@ -423,20 +427,15 @@ impl Call for QjsCallContext {
                 .expect("invalid variant");
 
             if let Some(inner) = payload {
-                self.stack.push(Persistent::save(ctx, inner));
+                cx.push_value(ctx, inner);
             }
             u32::try_from(discriminant).expect("variant discriminant overflow")
         })
     }
 
     fn pop_enum(&mut self, ty: Enum) -> u32 {
-        let persistent = self.pop_persistent();
-        with_ctx(|ctx| {
-            let name: String = persistent
-                .restore(ctx)
-                .unwrap()
-                .get()
-                .expect("expected enum string");
+        self.pop_with(|val| {
+            let name: String = val.get().expect("expected enum string");
             ty.names()
                 .position(|n| name == n)
                 .unwrap_or_else(|| panic!("unknown enum case: {name}")) as u32
@@ -444,9 +443,7 @@ impl Call for QjsCallContext {
     }
 
     fn pop_flags(&mut self, ty: Flags) -> u32 {
-        let persistent = self.pop_persistent();
-        with_ctx(|ctx| {
-            let val = persistent.restore(ctx).unwrap();
+        self.lower_top(|_, ctx, val| {
             let obj = val.as_object().expect("expected flags object");
             let mut bits = 0u32;
 
@@ -465,58 +462,51 @@ impl Call for QjsCallContext {
     }
 
     fn pop_borrow(&mut self, ty: Resource) -> u32 {
-        let persistent = self.pop_persistent();
-        with_ctx(|ctx| {
-            let val = persistent.restore(ctx).unwrap();
+        self.lower_top(|cx, ctx, val| {
             if ty.new().is_some() {
                 exported_resource_to_handle(ctx, ty, &val)
             } else {
                 let (handle, loan) = borrow_imported_resource(ty, &val)
                     .catch(ctx)
                     .expect("Failed to borrow imported resource");
-                self.loans.push(loan);
+                cx.loans.push(loan);
                 handle
             }
         })
     }
 
     fn pop_own(&mut self, ty: Resource) -> u32 {
-        let persistent = self.pop_persistent();
-        with_ctx(|ctx| {
-            let val = persistent.restore(ctx).unwrap();
+        self.lower_top(|cx, ctx, val| {
             if ty.new().is_some() {
                 exported_resource_to_handle(ctx, ty, &val)
             } else {
                 let (handle, transfer) = transfer_imported_resource(ty, &val)
                     .catch(ctx)
                     .expect("Failed to transfer imported resource");
-                self.transfers.push((self.transfer_group, transfer));
+                cx.transfers.push((cx.transfer_group, transfer));
                 handle
             }
         })
     }
 
     fn pop_tuple(&mut self, ty: Tuple) {
-        let persistent = self.stack.pop().expect("stack underflow");
-        with_ctx(|ctx| {
-            let val = persistent.restore(ctx).unwrap();
+        self.lower_top(|cx, ctx, val| {
             let arr = val.as_array().expect("expected array");
+
             for i in (0..ty.types().len()).rev() {
                 let elem: Value = arr.get(i).unwrap();
-                self.stack.push(Persistent::save(ctx, elem));
+                cx.push_value(ctx, elem);
             }
         });
     }
 
     fn pop_record(&mut self, ty: Record) {
-        let persistent = self.stack.pop().expect("stack underflow");
-        with_ctx(|ctx| {
-            let val = persistent.restore(ctx).unwrap();
+        self.lower_top(|cx, ctx, val| {
             let obj = val.as_object().expect("expected object");
 
             for (name, _) in ty.fields().rev() {
                 let field: Value = obj.get(fn_lookup(ctx, name)).unwrap();
-                self.stack.push(Persistent::save(ctx, field));
+                cx.push_value(ctx, field);
             }
         });
     }
@@ -554,10 +544,7 @@ impl Call for QjsCallContext {
     }
 
     fn pop_stream(&mut self, ty: Stream) -> u32 {
-        let persistent = self.pop_persistent();
-        with_ctx(|ctx| {
-            let v = persistent.restore(ctx).expect("restore stream value");
-
+        self.lower_top(|_, ctx, v| {
             if let Ok(class) = Class::<StreamReadable>::from_value(&v) {
                 return class
                     .borrow_mut()

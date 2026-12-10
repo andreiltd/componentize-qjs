@@ -55,7 +55,7 @@ impl Interpreter for QjsInterpreter {
                 cx.push_value(ctx, value);
             }
         });
-        cx.release_borrows();
+        cx.release_borrows_if_lowered();
         with_ctx(drain_resource_drops);
     }
 

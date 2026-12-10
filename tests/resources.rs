@@ -6,7 +6,9 @@ mod common;
 use common::{TestCase, WasiCtxState, engine};
 use componentize_qjs::Runtime;
 use wasmtime::Store;
-use wasmtime::component::{Instance, Linker, Resource, ResourceTable, ResourceType};
+use wasmtime::component::{
+    ComponentType, Instance, Lift, Linker, Resource, ResourceTable, ResourceType,
+};
 use wasmtime_wasi::WasiCtxBuilder;
 
 struct Token;
@@ -25,11 +27,20 @@ const WIT: &str = r#"
         export run: func(token: borrow<token>) -> u32;
         export run-kept: func() -> string;
     }
+
+    world result-getter {
+        use host.{token};
+        import host;
+        record reading { value: u32 }
+        export read: func(token: borrow<token>) -> reading;
+    }
 "#;
 
-/// Every built-in runtime: the borrow is released by the export path they share.
-const RUNTIMES: [Runtime<'static>; 4] = [
+/// Distinct built-in runtimes in this feature configuration.
+const RUNTIMES: &[Runtime<'static>] = &[
+    #[cfg(feature = "component-model-async")]
     Runtime::Default,
+    #[cfg(feature = "component-model-async")]
     Runtime::OptSize,
     Runtime::DefaultSync,
     Runtime::OptSizeSync,
@@ -37,9 +48,14 @@ const RUNTIMES: [Runtime<'static>; 4] = [
 
 /// The component of `script` on `runtime`, instantiated with a host serving
 /// `token` and a `peek` that answers 7 for any token it is lent.
-fn instantiate(runtime: Runtime<'static>, script: &str) -> (Store<WasiCtxState>, Instance) {
+fn instantiate(
+    runtime: Runtime<'static>,
+    world: &str,
+    script: &str,
+) -> (Store<WasiCtxState>, Instance) {
     let component = TestCase::new()
         .wit(WIT)
+        .world(world)
         .script(script)
         .runtime(runtime)
         .compile()
@@ -73,9 +89,10 @@ fn run(store: &mut Store<WasiCtxState>, instance: &Instance) -> wasmtime::Result
 
 #[test]
 fn test_sync_export_releases_imported_borrow() {
-    for runtime in RUNTIMES {
+    for &runtime in RUNTIMES {
         let (mut store, instance) = instantiate(
             runtime,
+            "borrows",
             r#"
             export function run(token) {
                 return 7;
@@ -96,9 +113,10 @@ fn test_sync_export_releases_imported_borrow() {
 
 #[test]
 fn test_borrow_kept_past_its_export_expires() {
-    for runtime in RUNTIMES {
+    for &runtime in RUNTIMES {
         let (mut store, instance) = instantiate(
             runtime,
+            "borrows",
             r#"
             import { peek } from "test:borrows/host";
 
@@ -130,6 +148,33 @@ fn test_borrow_kept_past_its_export_expires() {
         let (outcome,) = run_kept.call(&mut store, ()).unwrap();
         assert_eq!(outcome, "borrowed resource has expired", "{runtime:?}");
     }
+}
+
+#[test]
+fn test_sync_export_result_getter_can_use_imported_borrow() {
+    /// The WIT record whose field is read after the JS function returns.
+    #[derive(ComponentType, Lift)]
+    #[component(record)]
+    struct Reading {
+        value: u32,
+    }
+
+    let (mut store, instance) = instantiate(
+        Runtime::DefaultSync,
+        "result-getter",
+        r#"
+        import { peek } from "test:borrows/host";
+
+        export function read(token) {
+            return { get value() { return peek(token); } };
+        }
+        "#,
+    );
+    let read = instance
+        .get_typed_func::<(Resource<Token>,), (Reading,)>(&mut store, "read")
+        .unwrap();
+    let (reading,) = read.call(&mut store, (Resource::new_own(0),)).unwrap();
+    assert_eq!(reading.value, 7);
 }
 
 /// The same borrows lent to async exports, which end them when their task
