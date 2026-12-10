@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.2](https://github.com/andreiltd/componentize-qjs/compare/v0.6.1...v0.6.2) - 2026-12-10
+
+### Bug Fixes
+
+- keep sync export borrows alive through result lowering ([#122](https://github.com/andreiltd/componentize-qjs/pull/122))
+- release a sync export's borrows before it returns ([#121](https://github.com/andreiltd/componentize-qjs/pull/121))
+- *(deps)* update github ci dependencies ([#117](https://github.com/andreiltd/componentize-qjs/pull/117))
+- *(deps)* update rust dependencies ([#115](https://github.com/andreiltd/componentize-qjs/pull/115))
+
+### Miscellaneous
+
+- *(deps)* update npm dependencies ([#116](https://github.com/andreiltd/componentize-qjs/pull/116))
+- *(deps)* update dtolnay/rust-toolchain digest to 3900882 ([#114](https://github.com/andreiltd/componentize-qjs/pull/114))
+
 ## [0.6.1](https://github.com/andreiltd/componentize-qjs/compare/v0.6.0...v0.6.1) - 2026-11-26
 
 ### Bug Fixes
