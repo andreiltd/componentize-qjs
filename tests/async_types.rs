@@ -2654,7 +2654,7 @@ impl<T: Lift + Send + 'static> StreamConsumer<WasiCtxState> for StreamCollector<
         mut source: Source<'_, Self::Item>,
         _finish: bool,
     ) -> Poll<wasmtime::Result<StreamResult>> {
-        let mut values = Vec::with_capacity(source.remaining(&mut store));
+        let mut values = Vec::with_capacity(source.remaining(&mut store)?);
         source.read(&mut store, &mut values)?;
         self.values.lock().unwrap().extend(values);
 
