@@ -110,9 +110,17 @@ impl CopyEnd {
         Ok((handle, self.type_index))
     }
 
-    /// Transfer an idle endpoint to a matching canonical ABI parameter.
+    /// Transfer an endpoint to its exact WIT metadata slot.
     pub(crate) fn begin_transfer(&mut self, type_index: u32) -> Result<u32, EndpointError> {
-        if self.type_index != type_index {
+        self.begin_transfer_if(|index| index == type_index)
+    }
+
+    /// Consume an idle endpoint only if the destination accepts its WIT type.
+    pub(crate) fn begin_transfer_if(
+        &mut self,
+        accepts: impl FnOnce(u32) -> bool,
+    ) -> Result<u32, EndpointError> {
+        if !accepts(self.type_index) {
             return Err(EndpointError::WrongType(self.kind.label()));
         }
 

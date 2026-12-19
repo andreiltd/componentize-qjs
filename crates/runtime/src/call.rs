@@ -7,7 +7,7 @@ use crate::resources::{
     exported_resource_to_handle, make_imported_borrowed, make_imported_owned,
     transfer_imported_resource,
 };
-use crate::streams::{StreamReadable, StreamWritable};
+use crate::streams::{StreamReadable, StreamWritable, transfer_stream};
 use crate::tagged::{decode_tagged, encode_tagged};
 use crate::trivia::{fn_lookup, resolve_alias};
 use crate::typed_array;
@@ -558,17 +558,12 @@ impl Call for QjsCallContext {
     fn pop_stream(&mut self, ty: Stream) -> u32 {
         self.lower_top(|_, ctx, v| {
             if let Ok(class) = Class::<StreamReadable>::from_value(&v) {
-                return class
-                    .borrow_mut()
-                    .end
-                    .begin_transfer(ty.index() as u32)
+                return transfer_stream(ctx, &mut class.borrow_mut().end, ty)
                     .expect("stream cannot be transferred");
             }
+
             if let Ok(class) = Class::<StreamWritable>::from_value(&v) {
-                return class
-                    .borrow_mut()
-                    .end
-                    .begin_transfer(ty.index() as u32)
+                return transfer_stream(ctx, &mut class.borrow_mut().end, ty)
                     .expect("stream cannot be transferred");
             }
 
@@ -576,7 +571,7 @@ impl Call for QjsCallContext {
                 .catch(ctx)
                 .expect("Failed to inspect stream value")
             {
-                return crate::streams::lower_iterable(ctx, ty.index() as u32, v)
+                return crate::streams::lower_iterable(ctx, ty, v)
                     .catch(ctx)
                     .expect("Failed to lower WIT stream");
             }
