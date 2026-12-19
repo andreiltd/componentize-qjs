@@ -72,6 +72,13 @@ preserve the remaining argument order. Async calls activate their task before
 export lookup, then attach fulfillment/rejection callbacks to signal
 `task.return`; no JavaScript wrapper table is created.
 
+For an async export returning `future<T>` directly, an ordinary JS function's
+return value bypasses Promise resolution. This lets the runtime transfer a
+received endpoint unread or start a producer for a still-pending `Promise<T>`.
+For a JS `async` function the call Promise settles first. In both cases
+lowering checks for an explicit endpoint before adapting a payload, so a
+numeric payload cannot be mistaken for a canonical handle.
+
 ---
 
 ## `globalThis.wit` : Public Stream/Future API
@@ -114,9 +121,8 @@ If only one future type exists in the WIT world, `type` may be omitted.
 ### `wit.Future.from(value, type)`
 
 Adapt a value or Promise to a WIT future. Returns `{ readable, completion }`.
-Use the readable handle when returning a future from an async export; returning
-the payload Promise directly would cause JavaScript to await it before the WIT
-boundary is reached.
+Return `readable` to hand off the future from a JS `async` function without
+waiting for the payload. `completion` tracks the producer, not the read.
 
 ### Type Constants
 
@@ -190,6 +196,18 @@ Writable endpoint of a component-model stream.
 | `drop()` | Drop the writable end, releasing the underlying handle. |
 | `[Symbol.dispose]()` | Alias for `drop()`. |
 
+### `FutureView`
+
+WIT futures lift to lazy thenables. The read-only `handle` property exposes
+the underlying `FutureReadable`. `then(onFulfilled, onRejected)` chains off
+its cached `read()` Promise; `read()`, `cancelRead()`, `drop()` and
+`[Symbol.dispose]()` operate on that same endpoint. Passing a view directly
+to WIT transfers the handle without invoking `then`.
+
+When a future is itself the value resolving an async import or another
+future's read, the runtime delivers its non-thenable handle instead. This
+prevents JavaScript Promise resolution from implicitly consuming the endpoint.
+
 ### `FutureReadable`
 
 Readable endpoint of a component-model future.
@@ -204,9 +222,10 @@ operation without hiding JavaScript references from the garbage collector.
 | `drop()` | Drop the readable end. |
 | `[Symbol.dispose]()` | Alias for `drop()`. |
 
-An immediately completed cancellation settles the original operation just like
-a callback completion. A cancelled read clears the cached Promise, allowing a
-new `read()` to retry. A completed future cannot be written a second time.
+A terminal read releases the canonical handle and keeps the settled Promise
+until disposal. A cancelled read instead clears the cached Promise and keeps
+the handle, allowing a new `read()` to retry. A completed future cannot be
+written a second time.
 
 ### `FutureWritable`
 

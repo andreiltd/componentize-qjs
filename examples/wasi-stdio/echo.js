@@ -5,11 +5,11 @@ export const run = {
     async run() {
         const [input, status] = stdin.readViaStream();
         const written = await stdout.writeViaStream(input);
-        if (written.tag === "err") {
+        if (written.tag !== "ok") {
             throw written.val;
         }
-        const statusResult = await status.read();
-        if (statusResult.tag === "err") {
+        const statusResult = await status;
+        if (statusResult.tag !== "ok") {
             throw statusResult.val;
         }
     },

@@ -32,6 +32,8 @@ use std::alloc::Layout;
 pub struct QjsCallContext {
     /// Value stack for WIT to JS: arguments in, result out.
     stack: Vec<Persistent<Value<'static>>>,
+    /// A direct `future<T>` export may resolve to its payload instead of a handle.
+    future_result: bool,
     /// Tracks the current index per nested list iteration.
     iter_stack: SmallVec<[usize; 4]>,
     /// Keeps borrowed `&str` returns alive across FFI boundaries.
@@ -82,6 +84,17 @@ impl QjsCallContext {
     /// Retain a JS value on the conversion stack.
     pub(crate) fn push_value<'js>(&mut self, ctx: &rquickjs::Ctx<'js>, val: Value<'js>) {
         self.stack.push(Persistent::save(ctx, val));
+    }
+
+    /// Allow a settled payload only for the outermost future of an async export.
+    pub(crate) fn push_async_result<'js>(
+        &mut self,
+        ctx: &rquickjs::Ctx<'js>,
+        ty: Option<Type>,
+        value: Value<'js>,
+    ) {
+        self.future_result = matches!(ty.map(resolve_alias), Some(Type::Future(_)));
+        self.push_value(ctx, value);
     }
 
     /// Restore and remove the top conversion value.
@@ -514,7 +527,11 @@ impl Call for QjsCallContext {
     }
 
     fn pop_future(&mut self, ty: Future) -> u32 {
+        let future_result = self.future_result;
+
         self.pop_with(|v| {
+            let v = crate::futures::into_handle(v);
+
             if let Ok(class) = Class::<FutureReadable>::from_value(&v) {
                 return class
                     .borrow_mut()
@@ -533,11 +550,12 @@ impl Call for QjsCallContext {
 
             let ctx = v.ctx().clone();
 
-            if is_thenable(&v)
-                .catch(&ctx)
-                .expect("Failed to inspect future value")
+            if future_result
+                || is_thenable(&v)
+                    .catch(&ctx)
+                    .expect("Failed to inspect future value")
             {
-                return crate::futures::lower_thenable(&ctx, ty.index() as u32, v)
+                return crate::futures::lower_future_value(&ctx, ty.index() as u32, v)
                     .catch(&ctx)
                     .expect("Failed to lower WIT future");
             }
@@ -859,10 +877,7 @@ impl Call for QjsCallContext {
     }
 
     fn push_future(&mut self, ty: Future, handle: u32) {
-        with_ctx(|ctx| {
-            let obj = crate::futures::make_future_readable(ctx, ty.index() as u32, handle).unwrap();
-            self.stack.push(Persistent::save(ctx, obj.into_value()));
-        });
+        self.push_with(|ctx| crate::futures::lift_future(ctx, ty.index() as u32, handle).unwrap());
     }
 
     fn push_stream(&mut self, ty: Stream, handle: u32) {

@@ -439,47 +439,60 @@ constants at runtime.
 
 ### Futures
 
-Futures transfer a single value. They work like streams but carry exactly one
-value:
+A received `future<T>` is lazy. `await input`, `input.then(...)` and
+`input.read()` share a single read. Passing an unread future directly to a WIT
+import transfers the endpoint without reading it. In a JavaScript `async`
+function, use `return input.handle` to do the same: `return input` would
+implicitly await the value.
 
 ```wit
 package example:async-value;
 
 world async-value {
-    export compute: async func() -> future<string>;
+    export length: async func(input: future<string>) -> u32;
+    export forward: async func(input: future<string>) -> future<string>;
+    export uppercase: async func(input: future<string>) -> future<string>;
 }
 ```
 
 ```js
-export async function compute() {
-    const { readable, writable } = wit.Future();
+export async function length(input) {
+    return (await input).length;
+}
 
-    // Write the value (fire-and-forget; completes when reader reads)
-    writable.write("computed result");
+export async function forward(input) {
+    return input.handle;
+}
 
-    return readable;
+export function uppercase(input) {
+    return input.then(value => value.toUpperCase());
 }
 ```
 
-**Future type constants** follow the same pattern: `wit.Future.U32`,
-`wit.Future.STRING`, etc.
+For `async func(...) -> future<T>`, a plain JavaScript function like `uppercase`
+can return a `Promise<T>` immediately, before the payload is ready. An `async`
+function waits for its own Promise to settle first. It can return either an
+explicit handle or a payload, which the runtime wraps in a future.
 
-Future handles are deliberately not thenable: use `await readable.read()` to
-obtain the payload. This keeps `return readable` in an async export from
-implicitly consuming the future, and preserves nested future handles.
-Repeated `read()` calls share the same Promise; a cancelled read rejects that
-Promise and allows a subsequent read to retry.
+`await` preserves WIT payloads: `future<result<T, E>>` yields a tagged
+`ok` or `err` result, not a thrown WIT error. For `future<future<T>>`,
+`const inner = await outer` gives you an explicit handle. Use `await inner.read()`
+for the second read. A future returned directly by an `async` WIT import
+likewise arrives as a handle after awaiting the call.
 
+`wit.Future(type)` creates an explicit `{ readable, writable }` pair.
 `wit.Future.from(value, type)` adapts a value or Promise and returns
-`{ readable, completion }`. Return its `readable` from an async export rather
-than returning the payload Promise directly, which JavaScript would await.
+`{ readable, completion }`. Both factories return non-thenable readable handles,
+so an `async` function can return `readable` without consuming it. Use type
+constants like `wit.Future.STRING`, or omit `type` when the world has just
+one future type.
 
-**FutureReadable methods:**
+**Readable methods** (on both received futures and explicit handles):
 
 | Method | Returns | Description |
 |--------|---------|-------------|
-| `read()` | `Promise<T>` | Read the single value |
-| `cancelRead()` | result or `undefined` | Cancel an in-progress read |
+| `read()` | `Promise<T>` | Read the single value, reusing the cached Promise |
+| `cancelRead()` | result or `undefined` | Cancel the pending read, rejecting its Promise and allowing a retry |
 | `drop()` | `void` | Release the future handle |
 
 **FutureWritable methods:**
