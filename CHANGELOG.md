@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0](https://github.com/andreiltd/componentize-qjs/compare/v0.6.2...v0.7.0) - 2026-12-19
+
+### Bug Fixes
+
+- allow forwarding WIT streams across exports ([#131](https://github.com/andreiltd/componentize-qjs/pull/131))
+- handle numeric aliases in WIT streams ([#128](https://github.com/andreiltd/componentize-qjs/pull/128))
+
+### Features
+
+- [**breaking**] add native console support backed by WASI stdio ([#130](https://github.com/andreiltd/componentize-qjs/pull/130))
+- [**breaking**] target wasip3 by default ([#129](https://github.com/andreiltd/componentize-qjs/pull/129))
+- [**breaking**] make WIT futures directly awaitable ([#127](https://github.com/andreiltd/componentize-qjs/pull/127))
+- [**breaking**] lift numeric wit lists as typed arrays ([#126](https://github.com/andreiltd/componentize-qjs/pull/126))
+
+### Miscellaneous
+
+- bump wasmtime ([#125](https://github.com/andreiltd/componentize-qjs/pull/125))
+- *(deps)* update dependency node to v26 ([#118](https://github.com/andreiltd/componentize-qjs/pull/118))
+
 ## [0.6.2](https://github.com/andreiltd/componentize-qjs/compare/v0.6.1...v0.6.2) - 2026-12-10
 
 ### Bug Fixes
