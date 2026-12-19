@@ -192,6 +192,42 @@ fn test_typed_array_list_return() {
         .run();
 }
 
+/// Numeric aliases use the same typed array in both directions, including offset views.
+#[test]
+fn test_aliased_numeric_list_view() {
+    TestCase::new()
+        .wit(
+            r#"
+            package test:numeric-list;
+            world numeric-list {
+                type word = u32;
+                export tail: func(values: list<word>) -> list<word>;
+            }
+            "#,
+        )
+        .script(
+            r#"
+            export function tail(values) {
+                if (!(values instanceof Uint32Array)) throw new Error("expected Uint32Array");
+                return values.subarray(1);
+            }
+            "#,
+        )
+        .stub_wasi()
+        .expect_call(
+            "tail",
+            vec![Val::List(vec![
+                Val::U32(0),
+                Val::U32(u32::MAX),
+                Val::U32(7),
+            ])],
+            Val::List(vec![Val::U32(u32::MAX), Val::U32(7)]),
+        )
+        .build()
+        .unwrap()
+        .run();
+}
+
 #[test]
 fn test_option_type() {
     component()
@@ -1239,7 +1275,10 @@ fn test_empty_list() {
         )
         .script(
             r#"
-            export function count(items) { return items.length; }
+            export function count(items) {
+                if (!(items instanceof Uint32Array)) throw new Error("expected Uint32Array");
+                return items.length;
+            }
             export function makeEmpty() { return []; }
         "#,
         )
@@ -1631,7 +1670,6 @@ fn test_unsigned_integer_precision_boundaries() {
 
 #[test]
 fn test_echo_lists_of_each_primitive() {
-    // list<bool>, list<u8>, list<s32>, list<f64> — matching compjs echo_lists_* tests
     TestCase::new()
         .wit(
             r#"
@@ -1640,14 +1678,30 @@ fn test_echo_lists_of_each_primitive() {
                 export echo-bools: func(v: list<bool>) -> list<bool>;
                 export echo-u8s: func(v: list<u8>) -> list<u8>;
                 export echo-f64s: func(v: list<f64>) -> list<f64>;
+                export echo-s64s: func(v: list<s64>) -> list<s64>;
+                export echo-u64s: func(v: list<u64>) -> list<u64>;
             }
         "#,
         )
         .script(
             r#"
-            export function echoBools(v) { return v; }
+            export function echoBools(v) {
+                if (!Array.isArray(v)) throw new Error("expected Array");
+                return v;
+            }
             export function echoU8s(v) { return v; }
-            export function echoF64s(v) { return v; }
+            export function echoF64s(v) {
+                if (!(v instanceof Float64Array)) throw new Error("expected Float64Array");
+                return v;
+            }
+            export function echoS64s(v) {
+                if (!(v instanceof BigInt64Array)) throw new Error("expected BigInt64Array");
+                return v;
+            }
+            export function echoU64s(v) {
+                if (!(v instanceof BigUint64Array)) throw new Error("expected BigUint64Array");
+                return v;
+            }
         "#,
         )
         .stub_wasi()
@@ -1677,6 +1731,16 @@ fn test_echo_lists_of_each_primitive() {
                 Val::Float64(-0.5),
                 Val::Float64(f64::MAX),
             ]),
+        )
+        .expect_call(
+            "echo-s64s",
+            vec![Val::List(vec![Val::S64(i64::MIN)])],
+            Val::List(vec![Val::S64(i64::MIN)]),
+        )
+        .expect_call(
+            "echo-u64s",
+            vec![Val::List(vec![Val::U64(u64::MAX)])],
+            Val::List(vec![Val::U64(u64::MAX)]),
         )
         .build()
         .unwrap()

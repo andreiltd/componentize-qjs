@@ -197,8 +197,8 @@ a project root that contains shared files or `node_modules`.
 
 | WIT Type | JS Type | Example |
 |----------|---------|---------|
-| `list<T>` | `Array` | `[1, 2, 3]` |
-| `list<u8>` | `Uint8Array` or `Array` | `new Uint8Array([1, 2, 3])` |
+| `list<T>` (numeric `T`) | Matching typed array | `new Uint32Array([1, 2, 3])` for `list<u32>` |
+| `list<T>` (other `T`) | `Array` | `["a", "b"]` for `list<string>` |
 | `map<K, V>` | `Map` | `new Map([["key", value]])` |
 | `tuple<T, U, ...>` | `Array` | `[42, "hello"]` |
 | `option<T>` | `T \| undefined` (wrapped: `{ tag: "some"\|"none", val }`) | `undefined` for none (`null` is also accepted as none when passed to the host); wrapped when `T` is itself a bare option, as in jco: `option<option<T>>` is wrapped, `option<option<option<T>>>` is not |
@@ -208,6 +208,13 @@ a project root that contains shared files or `node_modules`.
 | `enum` | `string` (case name) | `"red"` |
 | `flags` | `object` (camelCase booleans) | `{ read: true, write: false }` |
 | `own<R>`, `borrow<R>` | resource object (methods on its prototype) | `input.blockingRead(n)` |
+
+Numeric lists arrive as `Uint8Array`, `Int8Array`, `Uint16Array`, `Int16Array`,
+`Uint32Array`, `Int32Array`, `BigUint64Array`, `BigInt64Array`, `Float32Array`
+or `Float64Array`, including through type aliases. Only the numeric level of a
+nested list is typed: `list<list<u32>>` arrives as an array of `Uint32Array`s.
+When calling imports or returning from exports, JavaScript can also supply
+ordinary arrays of numbers (or BigInts for `u64` and `s64`).
 
 ### Imported Resources
 

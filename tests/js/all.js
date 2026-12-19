@@ -101,7 +101,7 @@ export function sumTen(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10) {
 export function getAnswer() { return 42; }
 export function getMessage() { return "hello"; }
 export function getFlag() { return true; }
-export function flatten(nested) { return nested.reduce((acc, arr) => acc.concat(arr), []); }
+export function flatten(nested) { return nested.flatMap(items => Array.from(items)); }
 export function greetPerson(p) { return "Hello " + p.name + ", age " + p.age + ", active: " + p.active; }
 export function makePerson(name, age) { return { name: name, age: age, active: true }; }
 export function joinStrings(parts, sep) { return parts.join(sep); }

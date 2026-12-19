@@ -5,6 +5,16 @@ use crate::with_ctx;
 use heck::ToLowerCamelCase;
 use rquickjs::{Atom, Function, Object, Persistent, Symbol};
 use rquickjs::{Result, Value, function::Rest};
+use wit_dylib_ffi::Type;
+
+/// Follow named WIT aliases before choosing a JavaScript representation.
+pub(crate) fn resolve_alias(mut ty: Type) -> Type {
+    while let Type::Alias(alias) = ty {
+        ty = alias.ty();
+    }
+
+    ty
+}
 
 impl From<EndpointError> for rquickjs::Error {
     /// Preserve JS-facing errors without coupling endpoint state to QuickJS.

@@ -9,14 +9,15 @@ use crate::resources::{
 };
 use crate::streams::{StreamReadable, StreamWritable};
 use crate::tagged::decode_tagged;
-use crate::trivia::fn_lookup;
+use crate::trivia::{fn_lookup, resolve_alias};
 use crate::typed_array::try_typed_array_copy;
 use crate::with_ctx;
 
 use rquickjs::class::Class;
 use rquickjs::function::This;
 use rquickjs::{
-    BigInt, CatchResultExt, Coerced, Constructor, Function, IntoJs, Persistent, Symbol, Value,
+    BigInt, CatchResultExt, Coerced, Constructor, Function, IntoJs, Persistent, Symbol, TypedArray,
+    Value,
 };
 use smallvec::SmallVec;
 use wit_dylib_ffi::{
@@ -281,7 +282,8 @@ impl Call for QjsCallContext {
 
         let result = with_ctx(|ctx| {
             let val = persistent.restore(ctx).unwrap();
-            let result = match ty.ty() {
+
+            let result = match resolve_alias(ty.ty()) {
                 Type::U8 => try_typed_array_copy!(val, u8),
                 Type::S8 => try_typed_array_copy!(val, i8),
                 Type::U16 => try_typed_array_copy!(val, u16),
@@ -627,26 +629,41 @@ impl Call for QjsCallContext {
         self.push_with(|ctx| val.into_js(ctx).unwrap());
     }
 
+    /// Adopt numeric list storage as a typed array. Other lists use element-wise lifting.
     unsafe fn push_raw_list(&mut self, ty: List, ptr: *mut u8, len: usize) -> bool {
-        match ty.ty() {
-            Type::U8 => {
-                let vec = unsafe { Vec::from_raw_parts(ptr, len, len) };
-                with_ctx(|ctx| {
-                    let ta = rquickjs::TypedArray::<u8>::new(ctx.clone(), vec).unwrap();
-                    self.stack.push(Persistent::save(ctx, ta.into_value()));
-                });
-                true
-            }
-            Type::S8 => {
-                let vec = unsafe { Vec::from_raw_parts(ptr.cast::<i8>(), len, len) };
-                with_ctx(|ctx| {
-                    let ta = rquickjs::TypedArray::<i8>::new(ctx.clone(), vec).unwrap();
-                    self.stack.push(Persistent::save(ctx, ta.into_value()));
-                });
-                true
-            }
-            _ => false,
+        macro_rules! lift {
+            ($t:ty) => {
+                self.push_with(|ctx| {
+                    let values = if len == 0 {
+                        Vec::new()
+                    } else {
+                        // SAFETY: wit-dylib transfers the allocation on `true`. The
+                        // matched scalar has the canonical element size and alignment.
+                        unsafe { Vec::from_raw_parts(ptr.cast::<$t>(), len, len) }
+                    };
+
+                    TypedArray::<$t>::new(ctx.clone(), values)
+                        .unwrap()
+                        .into_value()
+                })
+            };
         }
+
+        match resolve_alias(ty.ty()) {
+            Type::U8 => lift!(u8),
+            Type::S8 => lift!(i8),
+            Type::U16 => lift!(u16),
+            Type::S16 => lift!(i16),
+            Type::U32 => lift!(u32),
+            Type::S32 => lift!(i32),
+            Type::U64 => lift!(u64),
+            Type::S64 => lift!(i64),
+            Type::F32 => lift!(f32),
+            Type::F64 => lift!(f64),
+            _ => return false,
+        }
+
+        true
     }
 
     fn push_list(&mut self, _ty: List, _capacity: usize) {
