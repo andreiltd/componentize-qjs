@@ -1,10 +1,9 @@
-use crate::CtxExt;
 use crate::endpoint::EndpointError;
-use crate::with_ctx;
+use crate::{CtxExt, with_ctx};
 
 use heck::ToLowerCamelCase;
-use rquickjs::{Atom, Function, Object, Persistent, Symbol};
-use rquickjs::{Result, Value, function::Rest};
+use rquickjs::function::IntoJsFunc;
+use rquickjs::{Function, Object, Persistent, Result, Symbol, Value};
 use wit_dylib_ffi::Type;
 
 /// Follow named WIT aliases before choosing a JavaScript representation.
@@ -31,53 +30,51 @@ impl From<EndpointError> for rquickjs::Error {
     }
 }
 
-/// Coerce closure lifetimes so the returned `Value<'js>` gets the same
-/// lifetime as the `Ctx<'js>` argument.
-///
-/// See: <https://github.com/rust-lang/rust/issues/97362>
-pub(crate) fn coerce_fn<F>(f: F) -> F
-where
-    F: for<'js> Fn(rquickjs::Ctx<'js>, Rest<Value<'js>>) -> Result<Value<'js>>,
-{
-    f
-}
-
-/// Resolve a JS Promise by calling the stored resolve function with the given value.
+/// Resolve a JS Promise with a saved result or `undefined`.
 pub(crate) fn resolve_promise(
     resolve: Persistent<Function<'static>>,
     result: Option<Persistent<Value<'static>>>,
 ) {
     with_ctx(|ctx| {
-        let resolve_fn = resolve.restore(ctx).expect("restore promise resolver");
-        let result_val = result.map_or(Value::new_undefined(ctx.clone()), |res| {
-            res.restore(ctx).unwrap()
-        });
+        let resolve = resolve.restore(ctx).expect("restore promise resolver");
+        let value = result.map_or_else(
+            || Value::new_undefined(ctx.clone()),
+            |value| value.restore(ctx).expect("restore promise result"),
+        );
 
-        resolve_fn
-            .call::<_, Value>((result_val,))
+        resolve
+            .call::<_, ()>((value,))
             .expect("Failed to resolve promise");
     });
 }
 
+/// Reject a JS Promise with a reason saved across an async operation.
 pub(crate) fn reject_promise(
     reject: Persistent<Function<'static>>,
     reason: Persistent<Value<'static>>,
 ) {
     with_ctx(|ctx| {
-        let reject_fn = reject.restore(ctx).expect("restore promise rejecter");
-        let reason_val = reason.restore(ctx).unwrap();
+        let reject = reject.restore(ctx).expect("restore promise rejecter");
+        let reason = reason.restore(ctx).expect("restore promise rejection");
 
-        reject_fn
-            .call::<_, Value>((reason_val,))
+        reject
+            .call::<_, ()>((reason,))
             .expect("Failed to reject promise");
     });
 }
 
-/// Get the well-known `Symbol.dispose`.
-pub(crate) fn symbol_dispose<'js>(ctx: &rquickjs::Ctx<'js>) -> Result<Atom<'js>> {
+/// Expose one native function as both `drop` and `[Symbol.dispose]`.
+pub(crate) fn register_dispose<'js, P>(
+    prototype: &Object<'js>,
+    dispose: impl IntoJsFunc<'js, P> + 'js,
+) -> Result<()> {
+    let ctx = prototype.ctx();
+    let function = Function::new(ctx.clone(), dispose)?;
+    prototype.set("drop", function.clone())?;
+
     let symbol: Object = ctx.globals().get("Symbol")?;
     let dispose: Symbol = symbol.get("dispose")?;
-    Ok(dispose.as_atom())
+    prototype.set(dispose.as_atom(), function)
 }
 
 /// Convert a WIT function name to lower camel case, caching the result.

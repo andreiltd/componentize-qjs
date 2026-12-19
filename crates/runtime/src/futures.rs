@@ -11,7 +11,7 @@ use crate::buffer::BufferGuard;
 use crate::endpoint::CopyEnd;
 use crate::result::JsCompletion;
 use crate::task::Pending;
-use crate::{QjsCallContext, resolve_promise, symbol_dispose, with_ctx};
+use crate::{QjsCallContext, register_dispose, resolve_promise, with_ctx};
 
 /// A received future is awaitable, but its underlying endpoint must not be:
 /// resolving a Promise with a thenable would read it instead of transferring it.
@@ -40,9 +40,7 @@ impl<'js> JsClass<'js> for FutureView<'js> {
         proto.set("read", Function::new(ctx.clone(), read)?)?;
         proto.set("cancelRead", Function::new(ctx.clone(), cancel)?)?;
 
-        let drop_fn = Function::new(ctx.clone(), dispose)?;
-        proto.set("drop", drop_fn.clone())?;
-        proto.set(symbol_dispose(ctx)?, drop_fn)?;
+        register_dispose(&proto, dispose)?;
 
         Ok(Some(proto))
     }
@@ -89,11 +87,7 @@ impl<'js> JsClass<'js> for FutureReadable<'js> {
             Function::new(ctx.clone(), future_cancel_read)?,
         )?;
 
-        let drop_fn = Function::new(ctx.clone(), future_drop_readable)?;
-        proto.set("drop", drop_fn.clone())?;
-
-        let dispose_sym = symbol_dispose(ctx)?;
-        proto.set(dispose_sym, drop_fn)?;
+        register_dispose(&proto, future_drop_readable)?;
 
         Ok(Some(proto))
     }
@@ -129,11 +123,7 @@ impl<'js> JsClass<'js> for FutureWritable {
             Function::new(ctx.clone(), future_cancel_write)?,
         )?;
 
-        let drop_fn = Function::new(ctx.clone(), future_drop_writable)?;
-        proto.set("drop", drop_fn.clone())?;
-
-        let dispose_sym = symbol_dispose(ctx)?;
-        proto.set(dispose_sym, drop_fn)?;
+        register_dispose(&proto, future_drop_writable)?;
 
         Ok(Some(proto))
     }

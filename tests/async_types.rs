@@ -1963,6 +1963,45 @@ async fn test_stream_write_uint32_array() {
     assert_eq!(values, vec![1, 2, 3, 4_294_967_295]);
 }
 
+/// Iterable items matching an aliased scalar are batches, including offset views.
+#[tokio::test]
+async fn test_aliased_stream_numeric_batches() {
+    let mut instance = TestCase::new()
+        .wit(
+            r#"
+            package test:sample-stream;
+            world sample-stream {
+                type word = u32;
+                type sample = word;
+                export samples: async func() -> list<sample>;
+                export unused-stream: async func() -> stream<sample>;
+            }
+            "#,
+        )
+        .script(
+            r#"
+            export async function samples() {
+                const batch = new Uint32Array([0, 4294967295, 7]).subarray(1);
+                const { readable, completion } = wit.Stream.from([batch]);
+                const samples = await readable.read(2);
+                readable.drop();
+                await completion;
+                return samples;
+            }
+
+            export function unusedStream() { throw new Error("type declaration only"); }
+            "#,
+        )
+        .build_async()
+        .await
+        .unwrap();
+
+    assert_eq!(
+        instance.call1_async("samples", &[]).await.unwrap(),
+        Val::List(vec![Val::U32(u32::MAX), Val::U32(7)])
+    );
+}
+
 #[tokio::test]
 async fn test_stream_write_int32_array() {
     // Verify the signed flavor (Int32Array → stream<s32>).
@@ -2854,6 +2893,48 @@ impl StreamProducer<WasiCtxState> for ByteProducer {
         destination.set_buffer(buf);
         Poll::Ready(Ok(StreamResult::Dropped))
     }
+}
+
+/// Byte aliases retain typed reads and multi-byte iterator chunks.
+#[tokio::test]
+async fn test_aliased_stream_byte_reads() {
+    let mut instance = TestCase::new()
+        .wit(
+            r#"
+            package test:byte-stream;
+            world byte-stream {
+                type octet = u8;
+                export consume: async func(input: stream<octet>) -> list<u8>;
+            }
+            "#,
+        )
+        .script(
+            r#"
+            export async function consume(input) {
+                const first = await input.read(1);
+                const chunk = await input.next();
+                input.drop();
+
+                if (!(first instanceof Uint8Array)) throw new Error("expected a byte read");
+                if (chunk.done || !(chunk.value instanceof Uint8Array)) {
+                    throw new Error("expected a byte chunk");
+                }
+                return [...first, ...chunk.value];
+            }
+            "#,
+        )
+        .build_async()
+        .await
+        .unwrap();
+
+    let (inst, store) = instance.parts();
+    let input = StreamReader::new(&mut *store, ByteProducer::new(vec![1, 0, 255])).unwrap();
+    let consume = inst
+        .get_typed_func::<(StreamReader<u8>,), (Vec<u8>,)>(&mut *store, "consume")
+        .unwrap();
+    let (bytes,) = consume.call_async(store, (input,)).await.unwrap();
+
+    assert_eq!(bytes, vec![1, 0, 255]);
 }
 
 #[tokio::test]

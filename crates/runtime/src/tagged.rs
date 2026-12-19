@@ -1,6 +1,22 @@
-//! Shared decoding for tagged JavaScript representations of WIT values.
+//! Shared encoding and decoding of tagged JavaScript representations of WIT values.
 
-use rquickjs::{Ctx, Exception, Value};
+use rquickjs::{Ctx, Exception, Object, Value};
+
+/// Omit `val` only for payloadless cases. A payload can itself be `undefined`.
+pub(crate) fn encode_tagged<'js>(
+    ctx: &Ctx<'js>,
+    tag: &str,
+    payload: Option<Value<'js>>,
+) -> rquickjs::Result<Value<'js>> {
+    let object = Object::new(ctx.clone())?;
+    object.set("tag", tag)?;
+
+    if let Some(value) = payload {
+        object.set("val", value)?;
+    }
+
+    Ok(object.into_value())
+}
 
 /// Decode a `{ tag, val? }` JavaScript representation against exact WIT cases.
 ///

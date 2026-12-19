@@ -11,6 +11,7 @@ use crate::abi::{SubtaskState, is_blocked_raw, subtask_cancel, subtask_drop};
 use crate::resources::validate_imported_resource;
 use crate::result::{JsCompletion, ResultBoundary};
 use crate::task::Pending;
+use crate::trivia::resolve_alias;
 use crate::{CtxExt, DetHashMap, QjsCallContext, reject_promise, with_ctx};
 
 /// A validated import invocation and its call-lifetime conversion state.
@@ -27,6 +28,7 @@ impl ImportCall {
         args: SmallVec<[Value<'js>; 8]>,
     ) -> rquickjs::Result<Self> {
         let param_count = func.params().len();
+
         if args.len() < param_count {
             return Err(rquickjs::Exception::throw_type(
                 ctx,
@@ -35,12 +37,9 @@ impl ImportCall {
         }
 
         let mut resources = DetHashMap::default();
-        for (mut ty, arg) in func.params().zip(&args) {
-            while let Type::Alias(alias) = ty {
-                ty = alias.ty();
-            }
 
-            let (resource, owned) = match ty {
+        for (ty, arg) in func.params().zip(&args) {
+            let (resource, owned) = match resolve_alias(ty) {
                 Type::Own(resource) => (resource, true),
                 Type::Borrow(resource) => (resource, false),
                 _ => continue,
@@ -51,6 +50,7 @@ impl ImportCall {
             }
 
             let handle = validate_imported_resource(resource, arg, owned)?;
+
             if let Some(was_owned) = resources.insert((resource.index(), handle), owned)
                 && (was_owned || owned)
             {
@@ -62,6 +62,7 @@ impl ImportCall {
         }
 
         let mut call = QjsCallContext::default();
+
         for arg in args.into_iter().rev() {
             call.push_value(ctx, arg);
         }

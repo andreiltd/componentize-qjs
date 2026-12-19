@@ -3,12 +3,12 @@
 use std::cell::Cell;
 
 use rquickjs::class::Class;
-use rquickjs::function::{Args, Rest, This};
-use rquickjs::{Ctx, Function, Object, Persistent, Value};
+use rquickjs::function::{Opt, This};
+use rquickjs::{Ctx, Function, Object, Value};
 
 use super::{StreamWritable, stream_write_one};
 use crate::CtxExt;
-use crate::typed_array::typed_array_len_as;
+use crate::typed_array;
 
 /// Install the public convenience methods on the writable prototype.
 pub(super) fn register<'js>(ctx: &Ctx<'js>, prototype: &Object<'js>) -> rquickjs::Result<()> {
@@ -39,7 +39,7 @@ fn stream_write_iterable_item<'js>(
     }
 
     let ty = ctx.wit().stream(type_index as usize);
-    let batch_len = typed_array_batch_len(&data, &ty)?;
+    let batch_len = typed_array::stream_batch_len(&data, ty)?;
     let expected = batch_len.unwrap_or(1);
 
     let result = if batch_len.is_some() {
@@ -59,33 +59,23 @@ fn map_write_completion<'js>(
 ) -> rquickjs::Result<Value<'js>> {
     let Some(promise) = result.as_object() else {
         let written: usize = result.get()?;
-        let (promise, resolve, _reject) = ctx.promise()?;
-        let complete = Value::new_bool(ctx.clone(), written == expected);
+        let (promise, resolve, _) = ctx.promise()?;
 
-        resolve.call::<_, Value>((complete,))?;
+        resolve.call::<_, ()>((written == expected,))?;
         return Ok(promise.into_value());
     };
 
     let then: Function = promise.get("then")?;
+    let complete = Function::new(ctx, move |count| {
+        write_count(count).map(|written| written == expected)
+    })?;
 
-    let complete = crate::coerce_fn(
-        move |ctx: Ctx<'_>, args: Rest<Value<'_>>| -> rquickjs::Result<Value<'_>> {
-            let written: usize = args
-                .0
-                .into_iter()
-                .next()
-                .ok_or_else(|| rquickjs::Error::new_from_js("undefined", "write count"))?
-                .get()?;
-            Ok(Value::new_bool(ctx, written == expected))
-        },
-    );
+    then.call((This(result), complete))
+}
 
-    let callback = Function::new(ctx.clone(), complete)?;
-    let mut args = Args::new(ctx, 1);
-
-    args.this(result)?;
-    args.push_arg(callback)?;
-    then.call_arg(args)
+/// A custom thenable can invoke its callback without a write count.
+fn write_count(Opt(count): Opt<usize>) -> rquickjs::Result<usize> {
+    count.ok_or_else(|| rquickjs::Error::new_from_js("undefined", "write count"))
 }
 
 /// Write an entire buffer, preserving immediate completion for empty or closed writes.
@@ -94,8 +84,7 @@ fn stream_write_all<'js>(
     ctx: Ctx<'js>,
     buffer: Value<'js>,
 ) -> rquickjs::Result<Value<'js>> {
-    let stream = this.0.into_inner().into_value();
-    write_all_step(ctx, stream, buffer, 0)
+    write_all_step(ctx, this.0, buffer, 0)
 }
 
 /// Write a suffix, retain its JS values, and continue after the promise settles.
@@ -104,14 +93,11 @@ fn stream_write_all<'js>(
 /// only once even when a custom writer supplies its own thenable.
 fn write_all_step<'js>(
     ctx: Ctx<'js>,
-    stream: Value<'js>,
+    stream: Class<'js, StreamWritable>,
     buffer: Value<'js>,
     total: usize,
 ) -> rquickjs::Result<Value<'js>> {
-    let class = Class::<StreamWritable>::from_value(&stream)?;
-    let closed = class.borrow().end.is_closed();
-
-    if closed {
+    if stream.borrow().end.is_closed() {
         return Ok(Value::new_number(ctx, total as f64));
     }
 
@@ -121,113 +107,49 @@ fn write_all_step<'js>(
         return Ok(Value::new_number(ctx, total as f64));
     }
 
-    let stream_obj = stream
-        .as_object()
-        .ok_or_else(|| rquickjs::Error::new_from_js("value", "stream object"))?;
-
-    let write_fn: Function = stream_obj.get("write")?;
-    let mut call_args = Args::new(ctx.clone(), 1);
-    call_args.this(stream.clone())?;
-    call_args.push_arg(buffer.clone())?;
-
-    let write_result: Value = write_fn.call_arg(call_args)?;
-    let promise_obj = write_result
+    let write: Function = stream.get("write")?;
+    let result: Value = write.call((This(stream.clone()), buffer.clone()))?;
+    let promise = result
         .as_object()
         .ok_or_else(|| rquickjs::Error::new_from_js("value", "promise"))?;
-    let then_fn: Function = promise_obj.get("then")?;
+    let then: Function = promise.get("then")?;
 
-    let stream_c = Cell::new(Some(Persistent::save(&ctx, stream)));
-    let buffer_c = Cell::new(Some(Persistent::save(&ctx, buffer)));
+    let pending = Cell::new(Some((stream, buffer)));
+    let next = move |ctx: Ctx<'js>, count| {
+        let count = write_count(count)?;
+        let (stream, buffer) = pending
+            .take()
+            .ok_or_else(|| rquickjs::Error::new_from_js("undefined", "write buffer"))?;
+        let buffer_len = write_all_buffer_len(&buffer)?;
 
-    let next = crate::coerce_fn(
-        move |ctx: Ctx<'_>, args: Rest<Value<'_>>| -> rquickjs::Result<Value<'_>> {
-            let count_val = args
-                .0
-                .into_iter()
-                .next()
-                .ok_or_else(|| rquickjs::Error::new_from_js("undefined", "write count"))?;
-            let count: usize = count_val.get()?;
-            let buf = buffer_c
-                .take()
-                .ok_or_else(|| rquickjs::Error::new_from_js("undefined", "write buffer"))?
-                .restore(&ctx)?;
-            let stream = stream_c
-                .take()
-                .ok_or_else(|| rquickjs::Error::new_from_js("undefined", "stream"))?
-                .restore(&ctx)?;
+        if count > buffer_len {
+            return Err(rquickjs::Exception::throw_range(
+                &ctx,
+                &format!("stream write reported {count} items for a {buffer_len}-item buffer"),
+            ));
+        }
 
-            let buffer_len = write_all_buffer_len(&buf)?;
+        if stream.borrow().end.is_closed() {
+            return Ok(Value::new_number(ctx, (total + count) as f64));
+        }
 
-            if count > buffer_len {
-                return Err(rquickjs::Exception::throw_range(
-                    &ctx,
-                    &format!("stream write reported {count} items for a {buffer_len}-item buffer"),
-                ));
-            }
+        if count == 0 {
+            return Err(rquickjs::Exception::throw_range(
+                &ctx,
+                "stream write made no progress",
+            ));
+        }
 
-            let class = Class::<StreamWritable>::from_value(&stream)?;
-            let closed = class.borrow().end.is_closed();
+        let obj = buffer
+            .as_object()
+            .ok_or_else(|| rquickjs::Error::new_from_js(buffer.type_of().as_str(), "array"))?;
+        let slice: Function = obj.get("slice")?;
+        let suffix = slice.call((This(buffer), count))?;
 
-            if count == 0 {
-                if closed {
-                    return Ok(Value::new_number(ctx, total as f64));
-                }
-
-                return Err(rquickjs::Exception::throw_range(
-                    &ctx,
-                    "stream write made no progress",
-                ));
-            }
-
-            if closed {
-                return Ok(Value::new_number(ctx, (total + count) as f64));
-            }
-
-            let obj = buf
-                .as_object()
-                .ok_or_else(|| rquickjs::Error::new_from_js(buf.type_of().as_str(), "array"))?;
-
-            let slice_fn: Function = obj.get("slice")?;
-            let mut slice_args = Args::new(ctx.clone(), 1);
-
-            slice_args.this(buf.clone())?;
-            slice_args.push_arg(count)?;
-            let sliced = slice_fn.call_arg(slice_args)?;
-
-            write_all_step(ctx, stream, sliced, total + count)
-        },
-    );
-
-    let callback = Function::new(ctx.clone(), next)?;
-    let mut then_args = Args::new(ctx.clone(), 1);
-
-    then_args.this(write_result)?;
-    then_args.push_arg(callback)?;
-    then_fn.call_arg(then_args)
-}
-
-/// Recognize typed arrays whose element type matches the stream payload.
-fn typed_array_batch_len<'js>(
-    data: &Value<'js>,
-    ty: &wit_dylib_ffi::Stream,
-) -> rquickjs::Result<Option<usize>> {
-    let Some((obj, elem_ty)) = data.as_object().zip(ty.ty()) else {
-        return Ok(None);
+        write_all_step(ctx, stream, suffix, total + count)
     };
 
-    match elem_ty {
-        wit_dylib_ffi::Type::U8 => typed_array_len_as!(obj, u8),
-        wit_dylib_ffi::Type::S8 => typed_array_len_as!(obj, i8),
-        wit_dylib_ffi::Type::U16 => typed_array_len_as!(obj, u16),
-        wit_dylib_ffi::Type::S16 => typed_array_len_as!(obj, i16),
-        wit_dylib_ffi::Type::U32 => typed_array_len_as!(obj, u32),
-        wit_dylib_ffi::Type::S32 => typed_array_len_as!(obj, i32),
-        wit_dylib_ffi::Type::U64 => typed_array_len_as!(obj, u64),
-        wit_dylib_ffi::Type::S64 => typed_array_len_as!(obj, i64),
-        wit_dylib_ffi::Type::F32 => typed_array_len_as!(obj, f32),
-        wit_dylib_ffi::Type::F64 => typed_array_len_as!(obj, f64),
-        _ => Ok(None),
-    }
+    then.call((This(result), Function::new(ctx, next)?))
 }
 
 /// Preserve native array lengths and checked numeric conversion for writeAll.
