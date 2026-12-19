@@ -9,7 +9,6 @@ edition = "2024"
 rust-version = "1.97"
 license = "Apache-2.0"
 repository = "https://github.com/andreiltd/componentize-qjs"
-homepage = "https://github.com/andreiltd/componentize-qjs"
 
 [workspace.dependencies]
 componentize-qjs = { path = "crates/core", version = "0.6.2", default-features = false }
@@ -33,7 +32,6 @@ rust-version.workspace = true
 description = "CLI for converting JavaScript to WebAssembly components using QuickJS"
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 readme = "README.md"
 
 [package.metadata.binstall]

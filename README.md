@@ -135,7 +135,7 @@ componentize-qjs [OPTIONS] --wit <WIT> --js <JS>
 | `--output <PATH>` | `-o` | Output path (default: `output.wasm`) |
 | `--module-root <PATH>` | | Root directory exposed read-only during Wizer for resolving JavaScript imports |
 | `--world <NAME>` | `-n` | World name when the WIT defines multiple worlds |
-| `--stub-wasi` | | Replace all WASI imports with trap stubs |
+| `--stub-wasi` | | Replace WASI imports with trap stubs and make console methods no-ops |
 | `--minify` | `-m` | Minify JS source before embedding |
 | `--opt-size` | | Use the built-in QuickJS runtime optimized for size |
 | `--sync` | | Use the non-async WASI 0.2 runtime instead of WASI 0.3 |

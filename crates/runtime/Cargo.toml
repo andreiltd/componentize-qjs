@@ -5,7 +5,6 @@ edition = "2024"
 description = "QuickJS runtime for componentize-qjs"
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 publish = false
 
 [lib]

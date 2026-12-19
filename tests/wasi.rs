@@ -221,6 +221,106 @@ fn test_wasi_stdio() {
 }
 
 #[test]
+fn test_console_stdio() {
+    let mut inst = TestCase::new()
+        .wit("package test:console; world example { export run: func(); }")
+        .script(
+            r#"
+            const { log } = console;
+            log("initializing");
+
+            export function run() {
+                log("hello", { answer: 42 }, [true, null]);
+                console.info("value", undefined, 7n, Symbol("id"));
+                console.debug();
+                console.warn("warning", 1);
+                console.error("error", 2);
+            }
+            "#,
+        )
+        .build()
+        .unwrap();
+
+    inst.call("run", &[], 0);
+    assert_eq!(
+        inst.stdout_bytes(),
+        b"hello {\"answer\":42} [true,null]\nvalue undefined 7n Symbol(id)\n\n"
+    );
+    assert_eq!(inst.stderr_bytes(), b"warning 1\nerror 2\n");
+}
+
+#[test]
+fn test_console_formatting_failures_are_local_to_one_argument() {
+    let mut inst = TestCase::new()
+        .wit("package test:console; world example { export run: func(); }")
+        .script(
+            r#"
+            export function run() {
+                const cycle = {};
+                cycle.self = cycle;
+                const broken = { get value() { throw new Error("unavailable"); } };
+                console.log(cycle, broken, "still here");
+                console.error(new TypeError("bad input"));
+            }
+            "#,
+        )
+        .build()
+        .unwrap();
+
+    inst.call("run", &[], 0);
+    assert_eq!(
+        inst.stdout_bytes(),
+        b"[unprintable] [unprintable] still here\n"
+    );
+    assert!(inst.stderr_bytes().starts_with(b"TypeError: bad input\n"));
+}
+
+#[test]
+fn test_console_stub_wasi_skips_formatting() {
+    let mut inst = TestCase::new()
+        .wit("package test:console; world example { export run: func() -> u32; }")
+        .script(
+            r#"
+            let calls = 0;
+            const value = { toJSON() { return ++calls; } };
+            const { log } = console;
+            log(value);
+
+            export function run() {
+                log(value);
+                console.info(value);
+                console.debug(value);
+                console.warn(value);
+                console.error(value);
+                return calls;
+            }
+            "#,
+        )
+        .stub_wasi()
+        .build()
+        .unwrap();
+
+    assert_eq!(inst.call1("run", &[]), Val::U32(0));
+    assert!(inst.stdout_bytes().is_empty());
+    assert!(inst.stderr_bytes().is_empty());
+}
+
+#[test]
+fn test_console_empty_world_initialization_error() {
+    let Err(err) = TestCase::new()
+        .wit("package test:console; world empty {}")
+        .script(r#"console.warn("loading settings"); throw new Error("missing file");"#)
+        .compile()
+    else {
+        panic!("module initialization should fail");
+    };
+
+    let message = format!("{err:#}");
+    assert!(message.contains("loading settings"), "{message}");
+    assert!(message.contains("missing file"), "{message}");
+}
+
+#[test]
 fn test_wasi_resources_finalized_during_result_lowering() {
     let mut inst = TestCase::new()
         .wit_dir(wasi_wit_dir())

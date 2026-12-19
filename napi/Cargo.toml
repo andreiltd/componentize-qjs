@@ -5,7 +5,6 @@ edition.workspace = true
 description = "Node.js bindings for componentize-qjs"
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 publish = false
 
 [lib]

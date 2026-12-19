@@ -5,6 +5,7 @@ mod call;
 mod endpoint;
 mod exports;
 mod futures;
+mod globals;
 mod imports;
 mod interpreter;
 mod module;
@@ -212,8 +213,9 @@ impl init::Guest for InitImpl {
         js: String,
         entry_path: Option<String>,
         disable_gc: bool,
+        stub_wasi: bool,
     ) -> Result<(), String> {
-        init_js(&shim, &js, entry_path.as_deref(), disable_gc)
+        init_js(&shim, &js, entry_path.as_deref(), disable_gc, stub_wasi)
     }
 }
 
@@ -229,6 +231,7 @@ fn init_js(
     js_source: &str,
     entry_path: Option<&str>,
     disable_gc: bool,
+    stub_wasi: bool,
 ) -> Result<(), String> {
     let state = JsState::get_or_init();
 
@@ -241,7 +244,9 @@ fn init_js(
     }
 
     state.with_ctx(|ctx| {
+        globals::register(ctx, stub_wasi)?;
         module::evaluate_shim(ctx, shim)?;
+
         let result = module::evaluate_user(ctx, js_source, entry_path);
         resources::drain_resource_drops(ctx);
         result

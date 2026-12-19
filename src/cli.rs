@@ -37,7 +37,7 @@ pub struct CliArgs {
     #[arg(short = 'n', long)]
     pub world: Option<String>,
 
-    /// Stub all WASI imports with traps
+    /// Stub all WASI imports with traps and make console methods no-ops
     #[arg(long)]
     pub stub_wasi: bool,
 
