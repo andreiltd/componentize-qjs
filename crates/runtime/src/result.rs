@@ -13,7 +13,7 @@ use rquickjs::{
 use wit_dylib_ffi::{Type, WitResult};
 
 use crate::tagged::decode_tagged;
-use crate::{reject_promise, resolve_promise};
+use crate::{reject_promise, resolve_alias, resolve_promise};
 
 #[derive(Clone, Copy)]
 enum ReturnShape {
@@ -167,14 +167,6 @@ impl ResultBoundary {
             Err(err) => Ok(Some(tagged_err(ctx, result_ty, err)?)),
         }
     }
-}
-
-fn resolve_alias(mut ty: Type) -> Type {
-    while let Type::Alias(alias) = ty {
-        ty = alias.ty();
-    }
-
-    ty
 }
 
 fn tagged_ok<'js>(

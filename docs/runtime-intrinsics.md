@@ -261,9 +261,10 @@ only after pending operations and their borrowed arguments have been released.
 
 ## rquickjs Integration
 
-The runtime uses rquickjs 0.13. Numeric typed arrays are copied into aligned,
-Rust-owned ABI buffers through `typed_array::TypedArrayExt`. The same module
-contains native-view validation and shared type-specific casting macros.
+When lifting a numeric list, the matching QuickJS typed array takes ownership
+of the canonical list allocation. In the other direction, typed arrays are
+copied into aligned, Rust-owned ABI buffers through `typed_array::TypedArrayExt`.
+The same module validates native views and provides type-specific casting macros.
 `BufferGuard` only handles allocation and ownership; WIT type dispatch remains
 in the call and stream conversion code.
 
