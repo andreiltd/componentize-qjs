@@ -6,7 +6,6 @@ rust-version.workspace = true
 description = "Convert JavaScript to WebAssembly components using QuickJS"
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 readme = "../../README.md"
 include = [
     "src/**/*",

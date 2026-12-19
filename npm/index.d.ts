@@ -20,7 +20,7 @@ export interface ComponentizeOpts {
   moduleRoot?: string
   /** World name to use from the WIT (omit for default world) */
   world?: string
-  /** Stub all WASI imports with traps (default: false) */
+  /** Stub all WASI imports with traps and make console methods no-ops (default: false) */
   stubWasi?: boolean
   /** Disable automatic garbage collection (default: false) */
   disableGc?: boolean

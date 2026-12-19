@@ -315,6 +315,11 @@ impl ComponentInstance {
         self.inner.stdout_bytes()
     }
 
+    /// Return bytes written to WASI stderr by this instance.
+    pub fn stderr_bytes(&self) -> Vec<u8> {
+        self.inner.stderr.contents().to_vec()
+    }
+
     /// Get the wasmtime instance and store for typed/interface function access.
     pub fn parts(&mut self) -> (&Instance, &mut Store<WasiCtxState>) {
         self.inner.parts()
@@ -329,6 +334,7 @@ pub struct AsyncComponentInstance {
     store: Store<WasiCtxState>,
     inner: Instance,
     stdout: MemoryOutputPipe,
+    stderr: MemoryOutputPipe,
 }
 
 impl AsyncComponentInstance {
@@ -359,16 +365,21 @@ impl AsyncComponentInstance {
         let engine = component.engine();
 
         let mut wasi_builder = WasiCtxBuilder::new();
+
         if !env_vars.is_empty() {
             wasi_builder.inherit_env();
+
             for (k, v) in &env_vars {
                 wasi_builder.env(k, v);
             }
         }
+
         let stdout = MemoryOutputPipe::new(10000);
+        let stderr = MemoryOutputPipe::new(10000);
         wasi_builder
             .stdin(MemoryInputPipe::new(stdin.unwrap_or_default()))
-            .stdout(stdout.clone());
+            .stdout(stdout.clone())
+            .stderr(stderr.clone());
 
         let wasi = wasi_builder.build();
         let table = ResourceTable::new();
@@ -381,6 +392,7 @@ impl AsyncComponentInstance {
             store,
             inner: instance,
             stdout,
+            stderr,
         })
     }
 

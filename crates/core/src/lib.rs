@@ -56,7 +56,7 @@ pub struct ComponentizeOpts<'a> {
     pub module_root: Option<&'a Path>,
     /// World name to use from the WIT (None = default world)
     pub world_name: Option<&'a str>,
-    /// Stub all WASI imports with traps
+    /// Stub all WASI imports with traps and make console methods no-ops
     pub stub_wasi: bool,
     /// Disable automatic garbage collection in the QuickJS runtime
     pub disable_gc: bool,
@@ -155,14 +155,7 @@ pub async fn componentize(opts: &ComponentizeOpts<'_>) -> Result<Vec<u8>> {
         .encode()
         .context("failed to link and encode component")?;
 
-    let mut component = wizer_init(
-        &pre_wizer_component,
-        &shim,
-        opts.js_source,
-        resolver,
-        opts.disable_gc,
-    )
-    .await?;
+    let mut component = wizer_init(&pre_wizer_component, &shim, resolver, opts).await?;
 
     component = stub_internal_imports(&component)
         .context("failed to stub internal module-loader import")?;
@@ -246,9 +239,8 @@ fn runtime_wasm(runtime: Runtime<'_>) -> &[u8] {
 async fn wizer_init(
     component: &[u8],
     shim: &str,
-    js: &str,
     resolver: Option<Resolver>,
-    disable_gc: bool,
+    opts: &ComponentizeOpts<'_>,
 ) -> Result<Vec<u8>> {
     let stdout = MemoryOutputPipe::new(10000);
     let stderr = MemoryOutputPipe::new(10000);
@@ -286,14 +278,20 @@ async fn wizer_init(
 
     register_module_loader(&mut linker, resolver.clone())?;
 
-    type InitParams<'a> = (&'a str, &'a str, Option<&'a str>, bool);
+    type InitParams<'a> = (&'a str, &'a str, Option<&'a str>, bool, bool);
     type InitResults = (std::result::Result<(), String>,);
 
     let instance = linker.instantiate_async(&mut store, &comp).await?;
     let init = instance.get_typed_func::<InitParams<'_>, InitResults>(&mut store, &init_name)?;
 
     let entry_path = resolver.as_ref().map(Resolver::entry_path);
-    let params = (shim, js, entry_path, disable_gc);
+    let params = (
+        shim,
+        opts.js_source,
+        entry_path,
+        opts.disable_gc,
+        opts.stub_wasi,
+    );
     let (result,) = init.call_async(&mut store, params).await?;
 
     result.map_err(|e| anyhow!("{e}")).with_context(move || {

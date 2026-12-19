@@ -17,7 +17,7 @@ pub struct ComponentizeOpts {
     pub module_root: Option<String>,
     /// World name to use from the WIT (omit for default world)
     pub world: Option<String>,
-    /// Stub all WASI imports with traps (default: false)
+    /// Stub all WASI imports with traps and make console methods no-ops (default: false)
     pub stub_wasi: Option<bool>,
     /// Disable automatic garbage collection (default: false)
     pub disable_gc: Option<bool>,
