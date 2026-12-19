@@ -3,9 +3,9 @@
 use heck::ToUpperCamelCase;
 use rquickjs::function::{Args, Constructor, Rest};
 use rquickjs::{Ctx, Exception, Function, Object, Persistent, Value};
-use wit_dylib_ffi::ExportFunction;
+use wit_dylib_ffi::{ExportFunction, Type};
 
-use crate::trivia::{fn_lookup, iface_lookup};
+use crate::trivia::{fn_lookup, iface_lookup, resolve_alias};
 use crate::wit_imports::{FuncKind, classify};
 use crate::{CtxExt, coerce_fn};
 
@@ -28,23 +28,37 @@ impl<'js> ExportCall<'js> {
 
     /// Invoke an async export and attach its canonical completion callbacks.
     ///
-    /// Keep thenable semantics: successful values and rejection reasons pass
-    /// through the WIT result boundary when the returned promise settles.
-    pub(crate) fn invoke_async(
-        self,
-        ctx: &Ctx<'js>,
-        func: ExportFunction,
-    ) -> rquickjs::Result<Value<'js>> {
+    /// For a direct `future<T>` result, an ordinary function can hand off the
+    /// payload Promise immediately. An `async` function's Promise represents
+    /// the call itself and can still resolve to an explicit endpoint.
+    pub(crate) fn invoke_async(self, ctx: &Ctx<'js>, func: ExportFunction) -> rquickjs::Result<()> {
+        let direct_future = match (&self, func.result().map(resolve_alias)) {
+            (Self::Function(function, _), Some(Type::Future(_))) => {
+                // SAFETY: QuickJS only inspects the class of this live function.
+                !unsafe { rquickjs::qjs::JS_IsAsyncFunction(function.as_raw()) }
+            }
+            _ => false,
+        };
+
         let completion = ctx.task().completion();
-        let fulfilled = completion.clone();
         // Native promise resolution assimilates thenables, accepts immediate
         // values, and ignores repeated settlements and throws after settlement.
         let (promise, resolve, reject) = ctx.promise()?;
+
         match self.invoke() {
+            Ok(value) if direct_future => {
+                let completion = completion.upgrade().expect("active export");
+                let val = Persistent::save(ctx, value);
+
+                completion.borrow_mut().settle(func, val, false);
+                return Ok(());
+            }
             Ok(value) => resolve.call::<_, ()>((value,))?,
             Err(rquickjs::Error::Exception) => reject.call::<_, ()>((ctx.catch(),))?,
             Err(error) => return Err(error),
         }
+
+        let fulfilled = completion.clone();
         let then = promise.then()?;
 
         let resolve = Function::new(

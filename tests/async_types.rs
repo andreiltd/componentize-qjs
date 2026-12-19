@@ -2469,33 +2469,112 @@ async fn test_future_object_return_shape() {
     assert_eq!(results.len(), 1);
 }
 
+/// Neither passing the view directly nor returning its handle should poll the producer.
 #[tokio::test]
-async fn test_future_build_with_input_output() {
-    // Verify component builds when WIT has future params and returns
-    let _instance = TestCase::new()
-        .wit(
-            r#"
-            package test:future-io;
-            world future-io {
-                export echo-future: async func(input: future<string>) -> future<string>;
-            }
-            "#,
-        )
-        .script(
-            r#"
-            export async function echoFuture(input) {
-                const { readable, writable } = wit.Future();
-                (async () => {
-                    const val = await input.read();
-                    await writable.write(val);
-                })();
-                return readable;
-            }
-            "#,
-        )
-        .build_async()
-        .await
+async fn test_future_forwarding_is_lazy() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let mut instance = component().await;
+    let (inst, store) = instance.parts();
+    let polled = Arc::new(AtomicBool::new(false));
+    let started = Arc::clone(&polled);
+    let input = FutureReader::new(&mut *store, async move {
+        started.store(true, Ordering::SeqCst);
+        wasmtime::error::Ok(42u32)
+    })
+    .unwrap();
+    let pass = inst
+        .get_typed_func::<(FutureReader<u32>,), (FutureReader<u32>,)>(&mut *store, "pass-future")
         .unwrap();
+    let forward = inst
+        .get_typed_func::<(FutureReader<u32>,), (FutureReader<u32>,)>(&mut *store, "forward-future")
+        .unwrap();
+    let read = inst
+        .get_typed_func::<(FutureReader<u32>,), (u32,)>(&mut *store, "read-future")
+        .unwrap();
+
+    let (passed,) = pass.call_async(&mut *store, (input,)).await.unwrap();
+    let (forwarded,) = forward.call_async(&mut *store, (passed,)).await.unwrap();
+    assert!(!polled.load(Ordering::SeqCst));
+    assert_eq!(read.call_async(store, (forwarded,)).await.unwrap(), (42,));
+    assert!(polled.load(Ordering::SeqCst));
+}
+
+/// Cancellation through the view rejects the chained read, not a second operation.
+#[tokio::test]
+async fn test_future_view_cancellation() {
+    let mut instance = component().await;
+    let (inst, store) = instance.parts();
+    let input =
+        FutureReader::new(&mut *store, std::future::pending::<wasmtime::Result<u32>>()).unwrap();
+    let cancel = inst
+        .get_typed_func::<(FutureReader<u32>,), (String,)>(&mut *store, "cancel-future")
+        .unwrap();
+
+    let (reason,) = cancel.call_async(store, (input,)).await.unwrap();
+    assert_eq!(reason, "future read cancelled");
+}
+
+/// The outer read must deliver the inner endpoint, not assimilate its payload.
+#[tokio::test]
+async fn test_nested_future_read_preserves_handle() {
+    let mut instance = component().await;
+    let (inst, store) = instance.parts();
+    let inner = FutureReader::new(&mut *store, async { wasmtime::error::Ok(42u32) }).unwrap();
+    let outer = FutureReader::new(&mut *store, async move { wasmtime::error::Ok(inner) }).unwrap();
+    let read = inst
+        .get_typed_func::<(FutureReader<FutureReader<u32>>,), (u32,)>(
+            &mut *store,
+            "read-nested-future",
+        )
+        .unwrap();
+
+    assert_eq!(read.call_async(store, (outer,)).await.unwrap(), (42,));
+}
+
+/// A resolved integer is a payload, not a raw canonical future handle.
+#[tokio::test]
+async fn test_future_async_export_returns_promised_payload() {
+    let mut instance = component().await;
+    let (inst, store) = instance.parts();
+    let make = inst
+        .get_typed_func::<(u32,), (FutureReader<u32>,)>(&mut *store, "make-future")
+        .unwrap();
+    let read = inst
+        .get_typed_func::<(FutureReader<u32>,), (u32,)>(&mut *store, "read-future")
+        .unwrap();
+
+    let (output,) = make.call_async(&mut *store, (u32::MAX,)).await.unwrap();
+    assert_eq!(
+        read.call_async(store, (output,)).await.unwrap(),
+        (u32::MAX,)
+    );
+}
+
+/// A plain JS function can hand off a future before its payload is available.
+#[tokio::test]
+async fn test_future_export_returns_pending_promise() {
+    let mut instance = component().await;
+    let (inst, store) = instance.parts();
+    let (send, receive) = tokio::sync::oneshot::channel::<u32>();
+    let input = FutureReader::new(&mut *store, receive).unwrap();
+    let map = inst
+        .get_typed_func::<(FutureReader<u32>,), (FutureReader<u32>,)>(&mut *store, "map-future")
+        .unwrap();
+    let read = inst
+        .get_typed_func::<(FutureReader<u32>,), (u32,)>(&mut *store, "read-future")
+        .unwrap();
+
+    let (output,) = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        map.call_async(&mut *store, (input,)),
+    )
+    .await
+    .expect("the export must return before its input settles")
+    .unwrap();
+
+    send.send(41).unwrap();
+    assert_eq!(read.call_async(store, (output,)).await.unwrap(), (42,));
 }
 
 #[tokio::test]

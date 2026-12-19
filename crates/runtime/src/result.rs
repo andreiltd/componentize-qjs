@@ -12,8 +12,8 @@ use rquickjs::{
 };
 use wit_dylib_ffi::{Type, WitResult};
 
+use crate::resolve_alias;
 use crate::tagged::decode_tagged;
-use crate::{reject_promise, resolve_alias, resolve_promise};
 
 #[derive(Clone, Copy)]
 enum ReturnShape {
@@ -43,7 +43,9 @@ impl<'js> JsCompletion<'js> {
     pub(crate) fn settle(self, resolve: &Function<'js>, reject: &Function<'js>) -> Result<()> {
         match self {
             Self::Return(value) => {
-                resolve.call::<_, Value>((value,))?;
+                // A bare future inside an async import or another future must
+                // cross this Promise boundary without thenable assimilation.
+                resolve.call::<_, Value>((crate::futures::into_handle(value),))?;
             }
             Self::Throw(reason) => {
                 reject.call::<_, Value>((reason,))?;
@@ -59,14 +61,12 @@ impl<'js> JsCompletion<'js> {
         resolve: Persistent<Function<'static>>,
         reject: Persistent<Function<'static>>,
     ) {
-        match self {
-            JsCompletion::Return(result) => {
-                resolve_promise(resolve, Some(Persistent::save(ctx, result)));
-            }
-            JsCompletion::Throw(reason) => {
-                reject_promise(reject, Persistent::save(ctx, reason));
-            }
-        }
+        let resolve = resolve.restore(ctx).expect("restore promise resolver");
+        let reject = reject.restore(ctx).expect("restore promise rejecter");
+
+        self.settle(&resolve, &reject)
+            .catch(ctx)
+            .expect("Failed to settle promise");
     }
 }
 

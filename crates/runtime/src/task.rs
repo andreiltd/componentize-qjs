@@ -479,9 +479,11 @@ impl TaskState {
                         }
                         .expect("async export result lowering failed");
                         let mut call = QjsCallContext::default();
+
                         if let Some(value) = value {
-                            call.push_value(ctx, value);
+                            call.push_async_result(ctx, func.result(), value);
                         }
+
                         self.finish_export();
                         func.call_task_return(&mut call);
                         call.complete_transfers(1);
