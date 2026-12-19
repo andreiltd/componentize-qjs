@@ -8,9 +8,9 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
-use common::{AsyncComponentInstance, TestCase, WasiCtxState};
+use common::{AsyncComponentInstance, TestCase, WasiCtxState, wasi_linker};
 use wasmtime::component::{
-    Component, Destination, FutureConsumer, FutureReader, Lift, Linker, ResourceTable, Source,
+    Component, Destination, FutureConsumer, FutureReader, Lift, ResourceTable, Source,
     StreamConsumer, StreamProducer, StreamReader, StreamResult, Val, VecBuffer,
 };
 use wasmtime::{AsContextMut, Store, StoreContextMut};
@@ -151,9 +151,7 @@ async fn test_async_custom_wit_root_import() {
             table: ResourceTable::new(),
         },
     );
-    let mut linker = Linker::new(engine);
-    wasmtime_wasi::p2::add_to_linker_async(&mut linker).unwrap();
-    wasmtime_wasi::p3::add_to_linker(&mut linker).unwrap();
+    let mut linker = wasi_linker(engine).unwrap();
     linker
         .root()
         .func_wrap_concurrent("host-add", |_, (left, right): (u32, u32)| {
@@ -227,9 +225,7 @@ async fn test_async_custom_wit_interface_imports() {
             table: ResourceTable::new(),
         },
     );
-    let mut linker = Linker::new(engine);
-    wasmtime_wasi::p2::add_to_linker_async(&mut linker).unwrap();
-    wasmtime_wasi::p3::add_to_linker(&mut linker).unwrap();
+    let mut linker = wasi_linker(engine).unwrap();
 
     let notifications = Arc::new(Mutex::new(Vec::new()));
     let host_notifications = Arc::clone(&notifications);
@@ -3052,6 +3048,61 @@ async fn test_pending_export_is_settled_by_a_sibling_export() {
     }
 }
 
+/// Suspending a second call must not overwrite the first call's task state.
+#[tokio::test]
+async fn test_concurrent_exports_resume_their_own_tasks() {
+    let mut instance = TestCase::new()
+        .wit(
+            r#"package test:task-context;
+            world test {
+                export wait: async func(value: u32) -> u32;
+                export release: async func() -> u32;
+            }"#,
+        )
+        .script(
+            r#"
+            const pending = [];
+            export function wait(value) {
+                return new Promise(resolve => pending.push(() => resolve(value)));
+            }
+            export function release() {
+                const count = pending.length;
+                while (pending.length) pending.pop()();
+                return count;
+            }
+            "#,
+        )
+        .build_async()
+        .await
+        .unwrap();
+    let (instance, store) = instance.parts();
+    let wait = instance
+        .get_typed_func::<(u32,), (u32,)>(&mut *store, "wait")
+        .unwrap();
+    let release = instance
+        .get_typed_func::<(), (u32,)>(&mut *store, "release")
+        .unwrap();
+    let first = wait.start_call_concurrent(&mut *store, (11,)).unwrap();
+    let second = wait.start_call_concurrent(&mut *store, (22,)).unwrap();
+
+    let results = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        store.run_concurrent(async |accessor| {
+            tokio::try_join!(
+                wait.finish_call_concurrent(accessor, first),
+                wait.finish_call_concurrent(accessor, second),
+                release.call_concurrent(accessor, ()),
+            )
+        }),
+    )
+    .await
+    .expect("both suspended calls should resume")
+    .unwrap()
+    .unwrap();
+
+    assert_eq!(results, ((11,), (22,), (2,)));
+}
+
 /// Stream adapters created while lowering a return value must start before exit.
 #[tokio::test]
 async fn test_jobs_queued_by_export_result_lowering_are_drained() {
@@ -3097,7 +3148,7 @@ async fn test_jobs_queued_by_export_result_lowering_are_drained() {
 #[tokio::test]
 async fn test_pending_export_sleeps_without_consuming_fuel() {
     use std::sync::atomic::{AtomicBool, Ordering};
-    use wasmtime::component::{Linker, ResourceTable};
+    use wasmtime::component::ResourceTable;
     use wasmtime::{Config, Engine, Store};
     use wasmtime_wasi::WasiCtxBuilder;
 
@@ -3141,9 +3192,7 @@ async fn test_pending_export_sleeps_without_consuming_fuel() {
     store.set_fuel(1_000_000_000).unwrap();
     let started = Arc::new(AtomicBool::new(false));
     let notified = Arc::clone(&started);
-    let mut linker = Linker::new(&engine);
-    wasmtime_wasi::p2::add_to_linker_async(&mut linker).unwrap();
-    wasmtime_wasi::p3::add_to_linker(&mut linker).unwrap();
+    let mut linker = wasi_linker(&engine).unwrap();
     linker
         .root()
         .func_wrap("ready", move |_, (): ()| {
@@ -3190,22 +3239,22 @@ async fn test_pending_export_sleeps_without_consuming_fuel() {
     assert_eq!(results, ((42,), (43,)));
 }
 
+// The guest and the runtime import the same WASI 0.3 clock interface.
+const CANCELLATION_WIT: &str = concat!(
+    include_str!("../examples/wasi-stdio/deps/wasi-clocks-0.3.0/package.wit"),
+    r#"
+    world cancellation {
+        import monotonic-clock;
+        export run: async func() -> bool;
+    }
+    "#,
+);
+
 /// Cancelling an import rejects its promise while leaving its caller able to await cleanup.
 #[tokio::test]
 async fn test_import_cancellation_preserves_export_and_stale_handles() {
     let mut instance = TestCase::new()
-        .wit(
-            r#"
-            package wasi:clocks@0.3.0;
-            interface monotonic-clock {
-                wait-for: async func(duration: u64);
-            }
-            world cancellation {
-                import monotonic-clock;
-                export run: async func() -> bool;
-            }
-            "#,
-        )
+        .wit(CANCELLATION_WIT)
         .script(
             r#"
             import { waitFor } from "wasi:clocks/monotonic-clock@0.3.0";
@@ -3257,16 +3306,7 @@ async fn test_import_cancellation_preserves_export_and_stale_handles() {
 #[tokio::test]
 async fn test_import_cancellation_ignores_prototype_setters() {
     let mut instance = TestCase::new()
-        .wit(
-            r#"
-            package wasi:clocks@0.3.0;
-            interface monotonic-clock { wait-for: async func(duration: u64); }
-            world cancellation {
-                import monotonic-clock;
-                export run: async func() -> bool;
-            }
-            "#,
-        )
+        .wit(CANCELLATION_WIT)
         .script(
             r#"
             import { waitFor } from "wasi:clocks/monotonic-clock@0.3.0";

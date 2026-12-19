@@ -23,8 +23,7 @@ pub struct ComponentizeOpts {
     pub disable_gc: Option<bool>,
     /// Use the built-in runtime optimized for smaller generated components
     pub opt_size: Option<bool>,
-    /// Use the built-in non-async runtime, producing components that do not use
-    /// the component-model async ABI
+    /// Use the WASI 0.2 runtime for hosts without WASI 0.3 or component-model async support
     pub sync: Option<bool>,
     /// Path to a custom QuickJS runtime Wasm module
     pub runtime: Option<String>,

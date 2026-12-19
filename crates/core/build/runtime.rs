@@ -8,8 +8,8 @@ use std::{env, fs};
 use anyhow::{Context, Result, bail};
 use flate2::read::GzDecoder;
 
-const WASI_SDK_VERSION: &str = "33";
-const WASI_SKD_DL_URL: &str = "https://github.com/WebAssembly/wasi-sdk/releases/download";
+const WASI_SDK_VERSION: &str = "35";
+const WASI_SDK_DL_URL: &str = "https://github.com/WebAssembly/wasi-sdk/releases/download";
 
 const BINARYEN_VERSION: &str = "130";
 const BINARYEN_DL_URL: &str = "https://github.com/WebAssembly/binaryen/releases/download";
@@ -135,7 +135,7 @@ impl CargoProfile {
 
 /// Shared nested Cargo targets for speed- and size-optimized variants.
 ///
-/// Sync and async builds with the same optimization flags share dependencies.
+/// The P2 and P3 builds share host dependencies within each directory.
 /// Both directories remain alive until every variant has finished.
 struct RuntimeTargetDirs {
     default: PathBuf,
@@ -234,7 +234,11 @@ fn build_runtime(
     profile: &CargoProfile,
     auditable: bool,
 ) -> Result<()> {
-    let target = "wasm32-wasip2";
+    let target = if build.async_support {
+        "wasm32-wasip3"
+    } else {
+        "wasm32-wasip2"
+    };
     let upcase = target.to_uppercase().replace('-', "_");
 
     // Get wasi-sdk - from env, cached, or download
@@ -242,8 +246,13 @@ fn build_runtime(
     eprintln!("Using wasi-sdk at: {}", wasi_sdk.display());
 
     let optimize_size = build.optimize_size;
-    let rustflags = profile.runtime_rustflags(optimize_size);
+    let mut rustflags = profile.runtime_rustflags(optimize_size);
     let cflags = profile.runtime_cflags(optimize_size);
+
+    if build.async_support {
+        // wit-component uses this export to allocate the library's TLS slot.
+        rustflags.push_str(" -Clink-arg=-Wl,--export=__wasm_library_tls_info");
+    }
 
     let clang = executable(&wasi_sdk, "bin/clang");
     let target_dir = target_dirs.get(optimize_size);
@@ -344,33 +353,28 @@ fn get_wasi_sdk(out_dir: &Path) -> Result<PathBuf> {
         }
     }
 
-    // Check cached location
-    let stable = out_dir.join("wasi-sdk");
+    let release = format!("wasi-sdk-{WASI_SDK_VERSION}");
+    let stable = out_dir.join(&release);
+
     if executable(&stable, "bin/clang").exists() {
         return Ok(stable);
     }
 
-    // Download wasi-sdk
     let (arch, os) = system()?;
-    let filename = format!("wasi-sdk-{WASI_SDK_VERSION}.0-{arch}-{os}.tar.gz");
-    let url = format!("{WASI_SKD_DL_URL}/wasi-sdk-{WASI_SDK_VERSION}/{filename}");
+    let name = format!("{release}.0-{arch}-{os}");
+    let url = format!("{WASI_SDK_DL_URL}/{release}/{name}.tar.gz");
 
     http_archive(&url, out_dir)?;
 
-    // Rename extracted directory to stable location
-    let extracted = find_wasi_sdk(out_dir).context("Could not find extracted wasi-sdk")?;
+    let extracted = out_dir.join(name);
+
+    if !executable(&extracted, "bin/clang").exists() {
+        bail!("Could not find clang in {}", extracted.display());
+    }
+
     install_tool_dir(&extracted, &stable).context("Failed to install wasi-sdk")?;
 
     Ok(stable)
-}
-
-/// Locate the extracted SDK directory.
-fn find_wasi_sdk(target_dir: &Path) -> Option<PathBuf> {
-    let pattern = target_dir.join("wasi-sdk*");
-    glob::glob(pattern.to_str()?)
-        .ok()?
-        .filter_map(Result::ok)
-        .find(|entry| entry.is_dir() && executable(entry, "bin/clang").exists())
 }
 
 /// Resolve wasm-opt from an override, the output cache, or its pinned release.

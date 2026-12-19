@@ -1,6 +1,6 @@
 //! `Interpreter` trait implementation for quickjs.
 use crate::CtxExt;
-use crate::abi::{self, Event};
+use crate::abi::Event;
 use crate::bindings::register;
 use crate::exports::prepare_export;
 use crate::resources::{ResourceTable, drain_resource_drops};
@@ -79,13 +79,7 @@ impl Interpreter for QjsInterpreter {
     }
 
     fn export_async_callback(event0: u32, event1: u32, event2: u32) -> u32 {
-        // Restore task state from host context
-        with_ctx(|ctx| {
-            let ptr = unsafe { abi::context_get() } as usize;
-            ctx.task().restore(ptr);
-            unsafe { abi::context_set(0) };
-        });
-
+        with_ctx(|ctx| ctx.task().restore());
         handle_event(Event::decode(event0, event1, event2));
 
         with_ctx(|ctx| ctx.task().poll())

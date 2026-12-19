@@ -52,6 +52,21 @@ pub fn async_engine() -> &'static Engine {
     })
 }
 
+/// Guest WIT may import WASI 0.2 even when the runtime uses WASI 0.3.
+pub fn wasi_linker(engine: &Engine) -> wasmtime::Result<Linker<WasiCtxState>> {
+    let mut linker = Linker::new(engine);
+    wasmtime_wasi::p2::add_to_linker_async(&mut linker)?;
+    wasmtime_wasi::p3::add_to_linker(&mut linker)?;
+    Ok(linker)
+}
+
+/// Drive componentization and WASI calls from synchronous tests.
+fn test_runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+}
+
 pub struct Expectation {
     pub func_name: String,
     pub params: Vec<Val>,
@@ -155,11 +170,7 @@ impl TestCase {
 
     /// Compile a reusable synchronous fixture without instantiating its snapshot.
     pub fn compile(&self) -> anyhow::Result<Component> {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-
-        let wasm = rt.block_on(self.componentize())?;
+        let wasm = test_runtime()?.block_on(self.componentize())?;
         Ok(Component::new(engine(), wasm)?)
     }
 
@@ -203,10 +214,10 @@ impl TestCase {
     }
 }
 
+/// Synchronous test API for exports that may use asynchronous WASI imports.
 pub struct ComponentInstance {
-    store: Store<WasiCtxState>,
-    inner: Instance,
-    stdout: MemoryOutputPipe,
+    inner: AsyncComponentInstance,
+    runtime: tokio::runtime::Runtime,
     expectations: Vec<Expectation>,
 }
 
@@ -242,33 +253,14 @@ impl ComponentInstance {
         stdin: Option<String>,
         expectations: Vec<Expectation>,
     ) -> anyhow::Result<Self> {
-        let engine = component.engine();
-
-        let mut wasi_builder = WasiCtxBuilder::new();
-        if !env_vars.is_empty() {
-            wasi_builder.inherit_env();
-            for (k, v) in &env_vars {
-                wasi_builder.env(k, v);
-            }
-        }
-        let stdout = MemoryOutputPipe::new(10000);
-        wasi_builder
-            .stdin(MemoryInputPipe::new(stdin.unwrap_or_default()))
-            .stdout(stdout.clone());
-
-        let wasi = wasi_builder.build();
-        let table = ResourceTable::new();
-
-        let mut store = Store::new(engine, WasiCtxState { wasi, table });
-        let mut linker = Linker::new(engine);
-        wasmtime_wasi::p2::add_to_linker_sync(&mut linker)?;
-
-        let instance = linker.instantiate(&mut store, component)?;
+        let runtime = test_runtime()?;
+        let inner = runtime.block_on(AsyncComponentInstance::from_component_with_stdin(
+            component, env_vars, stdin,
+        ))?;
 
         Ok(ComponentInstance {
-            store,
-            inner: instance,
-            stdout,
+            inner,
+            runtime,
             expectations,
         })
     }
@@ -285,16 +277,19 @@ impl ComponentInstance {
 
     /// Call an exported function with the given params and return results.
     pub fn call(&mut self, name: &str, params: &[Val], result_count: usize) -> Vec<Val> {
-        let func = self
-            .inner
-            .get_func(&mut self.store, name)
-            .unwrap_or_else(|| panic!("export `{name}` not found"));
+        self.try_call(name, params, result_count)
+            .unwrap_or_else(|e| panic!("calling `{name}` failed: {e:#}"))
+    }
 
-        let mut results = vec![Val::Bool(false); result_count];
-        func.call(&mut self.store, params, &mut results)
-            .unwrap_or_else(|e| panic!("calling `{name}` failed: {e:#}"));
-
-        results
+    /// Return guest traps to tests that expect a call to fail.
+    pub fn try_call(
+        &mut self,
+        name: &str,
+        params: &[Val],
+        result_count: usize,
+    ) -> anyhow::Result<Vec<Val>> {
+        self.runtime
+            .block_on(self.inner.call_async(name, params, result_count))
     }
 
     /// Call an exported function expecting a single return value.
@@ -317,12 +312,12 @@ impl ComponentInstance {
     }
 
     pub fn stdout_bytes(&self) -> Vec<u8> {
-        self.stdout.contents().to_vec()
+        self.inner.stdout_bytes()
     }
 
     /// Get the wasmtime instance and store for typed/interface function access.
     pub fn parts(&mut self) -> (&Instance, &mut Store<WasiCtxState>) {
-        (&self.inner, &mut self.store)
+        self.inner.parts()
     }
 }
 
@@ -379,10 +374,7 @@ impl AsyncComponentInstance {
         let table = ResourceTable::new();
 
         let mut store = Store::new(engine, WasiCtxState { wasi, table });
-        let mut linker = Linker::new(engine);
-        wasmtime_wasi::p2::add_to_linker_async(&mut linker)?;
-        wasmtime_wasi::p3::add_to_linker(&mut linker)?;
-
+        let linker = wasi_linker(engine)?;
         let instance = linker.instantiate_async(&mut store, component).await?;
 
         Ok(AsyncComponentInstance {
