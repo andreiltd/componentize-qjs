@@ -12,13 +12,15 @@ use crate::abi::{CopyResult, is_blocked_raw, unpack_copy_result};
 use crate::buffer::BufferGuard;
 use crate::endpoint::CopyEnd;
 use crate::task::Pending;
-use crate::typed_array::copy_typed_array_as;
-use crate::{QjsCallContext, resolve_promise, symbol_dispose, with_ctx};
+use crate::trivia::resolve_alias;
+use crate::typed_array;
+use crate::{QjsCallContext, register_dispose, resolve_promise, with_ctx};
 
 use rquickjs::JsLifetime;
 use rquickjs::class::{Class, JsClass, Trace};
 use rquickjs::function::{self, Opt, This};
 use rquickjs::{Ctx, Function, Object, Persistent, Symbol, Value};
+use wit_dylib_ffi::{Stream, Type};
 
 const BYTE_ITERATOR_CHUNK_SIZE: usize = 64 * 1024;
 
@@ -58,11 +60,8 @@ impl<'js> JsClass<'js> for StreamReadable {
             Function::new(ctx.clone(), stream_async_iterator)?,
         )?;
 
-        let drop_fn = Function::new(ctx.clone(), stream_drop_readable)?;
-        proto.set("drop", drop_fn.clone())?;
+        register_dispose(&proto, stream_drop_readable)?;
 
-        let dispose_sym = symbol_dispose(ctx)?;
-        proto.set(dispose_sym, drop_fn)?;
         Ok(Some(proto))
     }
 
@@ -100,11 +99,7 @@ impl<'js> JsClass<'js> for StreamWritable {
             Function::new(ctx.clone(), stream_cancel_write)?,
         )?;
 
-        let drop_fn = Function::new(ctx.clone(), stream_drop_writable)?;
-        proto.set("drop", drop_fn.clone())?;
-
-        let dispose_sym = symbol_dispose(ctx)?;
-        proto.set(dispose_sym, drop_fn)?;
+        register_dispose(&proto, stream_drop_writable)?;
 
         Ok(Some(proto))
     }
@@ -175,40 +170,17 @@ pub(crate) fn lower_iterable<'js>(
     Ok(handle)
 }
 
-/// Fast path for `writable.write(typedArray)`
-fn try_typed_array_to_buffer<'js>(
-    data: &Value<'js>,
-    ty: &wit_dylib_ffi::Stream,
-) -> rquickjs::Result<Option<(BufferGuard, usize)>> {
-    let Some(elem_ty) = ty.ty() else {
-        return Ok(None);
-    };
-
-    let Some(obj) = data.as_object() else {
-        return Ok(None);
-    };
-
-    match elem_ty {
-        wit_dylib_ffi::Type::U8 => copy_typed_array_as!(obj, ty, u8),
-        wit_dylib_ffi::Type::S8 => copy_typed_array_as!(obj, ty, i8),
-        wit_dylib_ffi::Type::U16 => copy_typed_array_as!(obj, ty, u16),
-        wit_dylib_ffi::Type::S16 => copy_typed_array_as!(obj, ty, i16),
-        wit_dylib_ffi::Type::U32 => copy_typed_array_as!(obj, ty, u32),
-        wit_dylib_ffi::Type::S32 => copy_typed_array_as!(obj, ty, i32),
-        wit_dylib_ffi::Type::U64 => copy_typed_array_as!(obj, ty, u64),
-        wit_dylib_ffi::Type::S64 => copy_typed_array_as!(obj, ty, i64),
-        wit_dylib_ffi::Type::F32 => copy_typed_array_as!(obj, ty, f32),
-        wit_dylib_ffi::Type::F64 => copy_typed_array_as!(obj, ty, f64),
-        _ => Ok(None),
-    }
-}
-
 fn stream_read<'js>(
     this: This<Class<'js, StreamReadable>>,
     ctx: Ctx<'js>,
     count: Opt<usize>,
 ) -> rquickjs::Result<Value<'js>> {
     stream_read_impl(this, ctx, count.0.unwrap_or(1), false)
+}
+
+/// Only byte streams use typed reads and multi-element iterator chunks.
+fn is_byte_stream(ty: Stream) -> bool {
+    matches!(ty.ty().map(resolve_alias), Some(Type::U8))
 }
 
 fn stream_next<'js>(
@@ -224,10 +196,7 @@ fn stream_next<'js>(
         return resolved_iterator_result(ctx.clone(), Value::new_undefined(ctx), true);
     }
 
-    let count = if matches!(
-        ctx.wit().stream(type_index as usize).ty(),
-        Some(wit_dylib_ffi::Type::U8)
-    ) {
+    let count = if is_byte_stream(ctx.wit().stream(type_index as usize)) {
         BYTE_ITERATOR_CHUNK_SIZE
     } else {
         1
@@ -372,18 +341,20 @@ fn finish_write<'js>(
 /// Lift copied elements before releasing their ABI buffer and resource guards.
 fn lift_stream_read_result<'js>(
     ctx: &Ctx<'js>,
-    ty: wit_dylib_ffi::Stream,
+    ty: Stream,
     mut call: QjsCallContext,
     buffer: BufferGuard,
     progress: usize,
     copy_result: CopyResult,
     iter: bool,
 ) -> rquickjs::Result<Value<'js>> {
-    let value = if matches!(ty.ty(), Some(wit_dylib_ffi::Type::U8)) {
+    let value = if is_byte_stream(ty) {
+        // SAFETY: a byte payload has alignment one and `progress` counts initialized bytes.
         let vec = unsafe { buffer.into_vec(progress) };
         rquickjs::TypedArray::<u8>::new(ctx.clone(), vec)?.into_value()
     } else {
         let arr = rquickjs::Array::new(ctx.clone())?;
+
         for offset in 0..progress {
             unsafe { ty.lift(&mut call, buffer.ptr().add(ty.abi_payload_size() * offset)) };
             arr.set(offset, call.pop_value(ctx))?;
@@ -572,7 +543,7 @@ fn stream_write_impl<'js>(
     let typed_array = if mode == StreamWriteMode::One {
         None
     } else {
-        try_typed_array_to_buffer(&data, &ty)?
+        typed_array::copy_stream_batch(&data, ty)?
     };
 
     let (buffer, write_count) = if let Some(pair) = typed_array {

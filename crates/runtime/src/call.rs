@@ -8,9 +8,9 @@ use crate::resources::{
     transfer_imported_resource,
 };
 use crate::streams::{StreamReadable, StreamWritable};
-use crate::tagged::decode_tagged;
+use crate::tagged::{decode_tagged, encode_tagged};
 use crate::trivia::{fn_lookup, resolve_alias};
-use crate::typed_array::try_typed_array_copy;
+use crate::typed_array;
 use crate::with_ctx;
 
 use rquickjs::class::Class;
@@ -167,6 +167,15 @@ impl QjsCallContext {
             self.push_value(ctx, v);
         });
     }
+
+    /// Wrap the selected case, consuming its payload from the conversion stack if present.
+    fn push_tagged(&mut self, tag: &str, has_payload: bool) {
+        with_ctx(|ctx| {
+            let payload = has_payload.then(|| self.pop_value(ctx));
+            let value = encode_tagged(ctx, tag, payload).unwrap();
+            self.push_value(ctx, value);
+        });
+    }
 }
 
 impl Drop for QjsCallContext {
@@ -192,15 +201,7 @@ impl Drop for QjsCallContext {
 /// since `undefined` would then mean both `none` and `some(none)`. So
 /// `option<option<T>>` is wrapped and `option<option<option<T>>>` is bare.
 fn option_is_nested(ty: WitOption) -> bool {
-    let mut inner = ty.ty();
-
-    loop {
-        match inner {
-            Type::Option(payload) => return !option_is_nested(payload),
-            Type::Alias(alias) => inner = alias.ty(),
-            _ => return false,
-        }
-    }
+    matches!(resolve_alias(ty.ty()), Type::Option(payload) if !option_is_nested(payload))
 }
 
 impl Call for QjsCallContext {
@@ -296,27 +297,18 @@ impl Call for QjsCallContext {
         let result = with_ctx(|ctx| {
             let val = persistent.restore(ctx).unwrap();
 
-            let result = match resolve_alias(ty.ty()) {
-                Type::U8 => try_typed_array_copy!(val, u8),
-                Type::S8 => try_typed_array_copy!(val, i8),
-                Type::U16 => try_typed_array_copy!(val, u16),
-                Type::S16 => try_typed_array_copy!(val, i16),
-                Type::U32 => try_typed_array_copy!(val, u32),
-                Type::S32 => try_typed_array_copy!(val, i32),
-                Type::U64 => try_typed_array_copy!(val, u64),
-                Type::S64 => try_typed_array_copy!(val, i64),
-                Type::F32 => try_typed_array_copy!(val, f32),
-                Type::F64 => try_typed_array_copy!(val, f64),
-                _ => Ok(None),
-            };
-            result.catch(ctx).expect("Failed to copy typed array")
+            typed_array::copy_list(&val, ty)
+                .catch(ctx)
+                .expect("Failed to copy typed array")
         });
 
         result.map(|(buffer, count)| {
             let (ptr, layout) = buffer.into_raw();
+
             if layout.size() > 0 {
                 self.deferred_deallocs.push((ptr, layout));
             }
+
             self.discard_lowered();
             (ptr.cast_const(), count)
         })
@@ -649,39 +641,28 @@ impl Call for QjsCallContext {
 
     /// Adopt numeric list storage as a typed array. Other lists use element-wise lifting.
     unsafe fn push_raw_list(&mut self, ty: List, ptr: *mut u8, len: usize) -> bool {
-        macro_rules! lift {
-            ($t:ty) => {
+        typed_array::with_numeric_type!(
+            ty.ty(),
+            T,
+            {
                 self.push_with(|ctx| {
                     let values = if len == 0 {
                         Vec::new()
                     } else {
                         // SAFETY: wit-dylib transfers the allocation on `true`. The
                         // matched scalar has the canonical element size and alignment.
-                        unsafe { Vec::from_raw_parts(ptr.cast::<$t>(), len, len) }
+                        unsafe { Vec::from_raw_parts(ptr.cast::<T>(), len, len) }
                     };
 
-                    TypedArray::<$t>::new(ctx.clone(), values)
+                    TypedArray::<T>::new(ctx.clone(), values)
                         .unwrap()
                         .into_value()
-                })
-            };
-        }
+                });
 
-        match resolve_alias(ty.ty()) {
-            Type::U8 => lift!(u8),
-            Type::S8 => lift!(i8),
-            Type::U16 => lift!(u16),
-            Type::S16 => lift!(i16),
-            Type::U32 => lift!(u32),
-            Type::S32 => lift!(i32),
-            Type::U64 => lift!(u64),
-            Type::S64 => lift!(i64),
-            Type::F32 => lift!(f32),
-            Type::F64 => lift!(f64),
-            _ => return false,
-        }
-
-        true
+                true
+            },
+            false,
+        )
     }
 
     fn push_list(&mut self, _ty: List, _capacity: usize) {
@@ -729,17 +710,7 @@ impl Call for QjsCallContext {
     fn push_option(&mut self, ty: WitOption, is_some: bool) {
         if option_is_nested(ty) {
             // Nested option: wrap so `none` and `some(none)` stay distinct.
-            let inner = if is_some { self.stack.pop() } else { None };
-            with_ctx(|ctx| {
-                let obj = rquickjs::Object::new(ctx.clone()).unwrap();
-                if let Some(inner) = inner {
-                    obj.set("tag", "some").unwrap();
-                    obj.set("val", inner.restore(ctx).unwrap()).unwrap();
-                } else {
-                    obj.set("tag", "none").unwrap();
-                }
-                self.stack.push(Persistent::save(ctx, obj.into_value()));
-            });
+            self.push_tagged(if is_some { "some" } else { "none" }, is_some);
         } else if !is_some {
             // Bare option: `none` is undefined, as in jco; `some(v)` leaves
             // `v` on the stack.
@@ -748,22 +719,13 @@ impl Call for QjsCallContext {
     }
 
     fn push_result(&mut self, ty: WitResult, is_err: bool) {
-        let has_payload = if is_err {
-            ty.err().is_some()
+        let (tag, payload) = if is_err {
+            ("err", ty.err())
         } else {
-            ty.ok().is_some()
+            ("ok", ty.ok())
         };
 
-        let inner = if has_payload { self.stack.pop() } else { None };
-
-        with_ctx(|ctx| {
-            let obj = rquickjs::Object::new(ctx.clone()).unwrap();
-            obj.set("tag", if is_err { "err" } else { "ok" }).unwrap();
-            if let Some(val) = inner {
-                obj.set("val", val.restore(ctx).unwrap()).unwrap();
-            }
-            self.stack.push(Persistent::save(ctx, obj.into_value()));
-        });
+        self.push_tagged(tag, payload.is_some());
     }
 
     fn push_variant(&mut self, ty: Variant, tag: u32) {
@@ -771,18 +733,8 @@ impl Call for QjsCallContext {
             .cases()
             .nth(tag as usize)
             .expect("variant tag out of range");
-        let has_payload = payload_ty.is_some();
 
-        let inner = if has_payload { self.stack.pop() } else { None };
-
-        with_ctx(|ctx| {
-            let obj = rquickjs::Object::new(ctx.clone()).unwrap();
-            obj.set("tag", name).unwrap();
-            if let Some(val) = inner {
-                obj.set("val", val.restore(ctx).unwrap()).unwrap();
-            }
-            self.stack.push(Persistent::save(ctx, obj.into_value()));
-        });
+        self.push_tagged(name, payload_ty.is_some());
     }
 
     fn push_enum(&mut self, ty: Enum, val: u32) {

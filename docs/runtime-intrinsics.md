@@ -280,12 +280,11 @@ only after pending operations and their borrowed arguments have been released.
 
 ## rquickjs Integration
 
-When lifting a numeric list, the matching QuickJS typed array takes ownership
-of the canonical list allocation. In the other direction, typed arrays are
-copied into aligned, Rust-owned ABI buffers through `typed_array::TypedArrayExt`.
-The same module validates native views and provides type-specific casting macros.
-`BufferGuard` only handles allocation and ownership; WIT type dispatch remains
-in the call and stream conversion code.
+The `typed_array` module resolves WIT element aliases and shares one numeric
+type mapping between lists and stream writes. Lifting a numeric list transfers
+the canonical allocation to the matching QuickJS typed array. Lowering a list
+or writing a stream batch copies the view into an aligned, Rust-owned ABI
+buffer. For stream reads, only `u8` and its aliases use `Uint8Array` chunks.
 
 The adapter uses `TypedArray::as_raw()`. The raw view supplies the
 actual view offset and byte length; element counts do not read an overridable

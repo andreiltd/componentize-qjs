@@ -1,13 +1,13 @@
 //! Shared export lookup, argument binding, invocation, and async completion.
 
 use heck::ToUpperCamelCase;
-use rquickjs::function::{Args, Constructor, Rest};
+use rquickjs::function::{Args, Constructor, Opt, This};
 use rquickjs::{Ctx, Exception, Function, Object, Persistent, Value};
 use wit_dylib_ffi::{ExportFunction, Type};
 
+use crate::CtxExt;
 use crate::trivia::{fn_lookup, iface_lookup, resolve_alias};
 use crate::wit_imports::{FuncKind, classify};
-use crate::{CtxExt, coerce_fn};
 
 /// A resolved export with its arguments and JavaScript receiver already bound.
 pub(crate) enum ExportCall<'js> {
@@ -41,68 +41,49 @@ impl<'js> ExportCall<'js> {
         };
 
         let completion = ctx.task().completion();
-        // Native promise resolution assimilates thenables, accepts immediate
-        // values, and ignores repeated settlements and throws after settlement.
-        let (promise, resolve, reject) = ctx.promise()?;
 
-        match self.invoke() {
+        let result = match self.invoke() {
             Ok(value) if direct_future => {
                 let completion = completion.upgrade().expect("active export");
-                let val = Persistent::save(ctx, value);
+                let value = Persistent::save(ctx, value);
 
-                completion.borrow_mut().settle(func, val, false);
+                completion.borrow_mut().settle(func, value, false);
                 return Ok(());
             }
-            Ok(value) => resolve.call::<_, ()>((value,))?,
-            Err(rquickjs::Error::Exception) => reject.call::<_, ()>((ctx.catch(),))?,
+            Ok(value) => Ok(value),
+            Err(rquickjs::Error::Exception) => Err(ctx.catch()),
             Err(error) => return Err(error),
+        };
+
+        // Native promise resolution assimilates thenables and ignores repeated settlements.
+        let (promise, resolve, reject) = ctx.promise()?;
+
+        match result {
+            Ok(value) => resolve.call::<_, ()>((value,))?,
+            Err(reason) => reject.call::<_, ()>((reason,))?,
         }
 
-        let fulfilled = completion.clone();
+        // Record settlement for the owning export; another task may be draining jobs.
+        let on_settle = |rejected| {
+            let completion = completion.clone();
+
+            move |ctx: Ctx<'js>, Opt(value): Opt<Value<'js>>| {
+                let Some(completion) = completion.upgrade() else {
+                    return;
+                };
+
+                let value = value.unwrap_or_else(|| Value::new_undefined(ctx.clone()));
+                let value = Persistent::save(&ctx, value);
+
+                completion.borrow_mut().settle(func, value, rejected);
+            }
+        };
+
         let then = promise.then()?;
+        let on_fulfilled = Function::new(ctx.clone(), on_settle(false))?;
+        let on_rejected = Function::new(ctx.clone(), on_settle(true))?;
 
-        let resolve = Function::new(
-            ctx.clone(),
-            coerce_fn(move |ctx: Ctx<'_>, args: Rest<Value<'_>>| {
-                let value = args
-                    .0
-                    .into_iter()
-                    .next()
-                    .unwrap_or_else(|| Value::new_undefined(ctx.clone()));
-
-                // Record settlement for the owning export; another task may be draining jobs.
-                if let Some(fulfilled) = fulfilled.upgrade() {
-                    fulfilled
-                        .borrow_mut()
-                        .settle(func, Persistent::save(&ctx, value), false);
-                }
-                Ok(Value::new_undefined(ctx))
-            }),
-        )?;
-
-        let reject = Function::new(
-            ctx.clone(),
-            coerce_fn(move |ctx: Ctx<'_>, args: Rest<Value<'_>>| {
-                let reason = args
-                    .0
-                    .into_iter()
-                    .next()
-                    .unwrap_or_else(|| Value::new_undefined(ctx.clone()));
-
-                if let Some(completion) = completion.upgrade() {
-                    completion
-                        .borrow_mut()
-                        .settle(func, Persistent::save(&ctx, reason), true);
-                }
-                Ok(Value::new_undefined(ctx))
-            }),
-        )?;
-
-        let mut args = Args::new(ctx.clone(), 2);
-        args.this(promise)?;
-        args.push_arg(resolve)?;
-        args.push_arg(reject)?;
-        then.call_arg(args)
+        then.call((This(promise), on_fulfilled, on_rejected))
     }
 }
 

@@ -9,10 +9,10 @@ use std::rc::Rc;
 
 use rquickjs::class::{Class, JsClass, Readable, Trace};
 use rquickjs::function::{Constructor, This};
-use rquickjs::{Ctx, Exception, Function, JsLifetime, Object, Persistent, Value};
+use rquickjs::{Ctx, Exception, JsLifetime, Object, Persistent, Value};
 use wit_dylib_ffi::Resource;
 
-use crate::{CtxExt, DetHashMap, symbol_dispose};
+use crate::{CtxExt, DetHashMap, register_dispose};
 
 /// Defers owned-handle destruction until the runtime reaches a safe host-call point.
 #[derive(Default)]
@@ -210,9 +210,7 @@ impl<'js> JsClass<'js> for ImportedResource {
 
     fn prototype(ctx: &Ctx<'js>) -> rquickjs::Result<Option<Object<'js>>> {
         let prototype = Object::new(ctx.clone())?;
-        let dispose = Function::new(ctx.clone(), dispose_imported_resource)?;
-        prototype.set("drop", dispose.clone())?;
-        prototype.set(symbol_dispose(ctx)?, dispose)?;
+        register_dispose(&prototype, dispose_imported_resource)?;
         Ok(Some(prototype))
     }
 

@@ -4,7 +4,7 @@
 //! Function returns, however, follow the JCO/ComponentizeJS convention:
 //! `ok` is returned/resolved and `err` is thrown/rejected.
 
-use rquickjs::function::Args;
+use rquickjs::function::This;
 use rquickjs::object::Property;
 use rquickjs::{
     CatchResultExt, CaughtError, CaughtResult, Constructor, Ctx, Function, Object, Persistent,
@@ -12,8 +12,8 @@ use rquickjs::{
 };
 use wit_dylib_ffi::{Type, WitResult};
 
-use crate::resolve_alias;
-use crate::tagged::decode_tagged;
+use crate::tagged::{decode_tagged, encode_tagged};
+use crate::trivia::resolve_alias;
 
 #[derive(Clone, Copy)]
 enum ReturnShape {
@@ -135,7 +135,7 @@ impl ResultBoundary {
         self.lower_caught(ctx, Err(CaughtError::Value(reason)))
     }
 
-    /// Lower a fulfilled async JS export into a canonical return value.
+    /// Lower a successful sync or async export into a canonical return value.
     pub(crate) fn lower_value<'js>(
         &self,
         ctx: &Ctx<'js>,
@@ -144,65 +144,30 @@ impl ResultBoundary {
         match self.shape {
             ReturnShape::None => Ok(None),
             ReturnShape::Plain => Ok(Some(value)),
-            ReturnShape::Result(result_ty) => Ok(Some(tagged_ok(ctx, result_ty, value)?)),
+            ReturnShape::Result(ty) => {
+                let payload = ty.ok().map(|_| value);
+                encode_tagged(ctx, "ok", payload).catch(ctx).map(Some)
+            }
         }
     }
 
+    /// Only top-level WIT results turn thrown JS values into `err` cases.
     fn lower_caught<'js>(
         &self,
         ctx: &Ctx<'js>,
         result: CaughtResult<'js, Value<'js>>,
     ) -> CaughtResult<'js, Option<Value<'js>>> {
-        let ReturnShape::Result(result_ty) = self.shape else {
-            return match (self.shape, result) {
-                (ReturnShape::None, Ok(_)) => Ok(None),
-                (ReturnShape::Plain, Ok(value)) => Ok(Some(value)),
-                (ReturnShape::Result(_), _) => unreachable!(),
-                (_, Err(err)) => Err(err),
-            };
-        };
-
-        match result {
-            Ok(value) => Ok(Some(tagged_ok(ctx, result_ty, value)?)),
-            Err(err) => Ok(Some(tagged_err(ctx, result_ty, err)?)),
+        match (result, self.shape) {
+            (Ok(value), _) => self.lower_value(ctx, value),
+            (Err(err), ReturnShape::Result(ty)) => {
+                let err_ty = ty.err();
+                let value = result_error_payload(ctx, err_ty, err)?;
+                let payload = err_ty.map(|_| value);
+                encode_tagged(ctx, "err", payload).catch(ctx).map(Some)
+            }
+            (Err(err), _) => Err(err),
         }
     }
-}
-
-fn tagged_ok<'js>(
-    ctx: &Ctx<'js>,
-    ty: WitResult,
-    payload: Value<'js>,
-) -> CaughtResult<'js, Value<'js>> {
-    let obj = Object::new(ctx.clone()).map_err(|err| CaughtError::from_error(ctx, err))?;
-    obj.set("tag", "ok")
-        .map_err(|err| CaughtError::from_error(ctx, err))?;
-
-    if ty.ok().is_some() {
-        obj.set("val", payload)
-            .map_err(|err| CaughtError::from_error(ctx, err))?;
-    }
-
-    Ok(obj.into_value())
-}
-
-fn tagged_err<'js>(
-    ctx: &Ctx<'js>,
-    ty: WitResult,
-    err: CaughtError<'js>,
-) -> CaughtResult<'js, Value<'js>> {
-    let payload = result_error_payload(ctx, ty.err(), err)?;
-    let obj = Object::new(ctx.clone()).map_err(|err| CaughtError::from_error(ctx, err))?;
-
-    obj.set("tag", "err")
-        .map_err(|err| CaughtError::from_error(ctx, err))?;
-
-    if ty.err().is_some() {
-        obj.set("val", payload)
-            .map_err(|err| CaughtError::from_error(ctx, err))?;
-    }
-
-    Ok(obj.into_value())
 }
 
 fn result_error_payload<'js>(
@@ -220,10 +185,8 @@ fn result_error_payload<'js>(
         return Ok(reason);
     };
 
-    if has_own_property(ctx, obj, "payload").map_err(|err| CaughtError::from_error(ctx, err))? {
-        return obj
-            .get("payload")
-            .map_err(|err| CaughtError::from_error(ctx, err));
+    if has_own_property(ctx, obj, "payload").catch(ctx)? {
+        return obj.get("payload").catch(ctx);
     }
 
     if reason.is_error()
@@ -245,11 +208,7 @@ fn has_own_property<'js>(ctx: &Ctx<'js>, obj: &Object<'js>, key: &str) -> Result
     let proto: Object = ctor.get("prototype")?;
     let has_own_property: Function = proto.get("hasOwnProperty")?;
 
-    let mut args = Args::new(ctx.clone(), 1);
-    args.this(obj.clone())?;
-    args.push_arg(key)?;
-
-    has_own_property.call_arg(args)
+    has_own_property.call((This(obj.clone()), key))
 }
 
 fn component_error_value<'js>(ctx: &Ctx<'js>, payload: Value<'js>) -> Result<Value<'js>> {
