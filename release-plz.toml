@@ -1,6 +1,6 @@
 [workspace]
 # Release the core lib crate and CLI to crates.io.
-# Runtime is compiled to wasm32-wasip2 and embedded; napi is for npm only.
+# Async (WASIp3) and sync (WASIp2) runtimes are embedded; napi is for npm only.
 
 [[package]]
 name = "componentize-qjs-runtime"

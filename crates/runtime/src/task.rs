@@ -1,7 +1,7 @@
 //! Async task state management for inflight export calls.
 #![allow(unsafe_code)]
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 use wit_dylib_ffi::ExportFunction;
 
@@ -255,11 +255,13 @@ impl TaskInner {
     }
 }
 
-/// Task state for the active async export.
-///
-/// The state lives here while QuickJS is running. [`TaskState::poll`] moves it
-/// into a host context pointer while waiting, and [`TaskState::restore`] moves
-/// it back when the callback resumes.
+thread_local! {
+    // wasm32-wasip3 reserves context slot 0 for the stack pointer. Its task
+    // hook switches TLS when an async export suspends or resumes.
+    static SUSPENDED_TASK: Cell<Option<TaskInner>> = const { Cell::new(None) };
+}
+
+/// State of the async export currently running in QuickJS.
 #[derive(JsLifetime)]
 pub(crate) struct TaskState(RefCell<Option<TaskInner>>);
 
@@ -322,12 +324,9 @@ impl TaskState {
         drop(call);
     }
 
-    /// Restore task state previously transferred to the host by [`Self::poll`].
-    pub(crate) fn restore(&self, ptr: usize) {
-        assert_ne!(ptr, 0, "missing suspended task state");
-        // `poll` created this allocation with `Box::into_raw`; the host returns
-        // the same pointer exactly once on the next callback.
-        let inner = unsafe { *Box::from_raw(ptr as *mut TaskInner) };
+    /// Restore the calling task's state when its callback resumes.
+    pub(crate) fn restore(&self) {
+        let inner = SUSPENDED_TASK.take().expect("missing suspended task state");
         let mut state = self.0.borrow_mut();
         assert!(state.is_none(), "task state already active");
         *state = Some(inner);
@@ -456,8 +455,7 @@ impl TaskState {
 
     /// Drain the QuickJS job queue and either finish or suspend the export.
     ///
-    /// Suspending transfers `TaskInner` into a raw host-context pointer. No Rust
-    /// owner remains until the host supplies that pointer to [`Self::restore`].
+    /// Keep suspended state local to the task so sibling exports can run.
     pub(crate) fn poll(&self) -> u32 {
         with_ctx(|ctx| {
             loop {
@@ -517,9 +515,8 @@ impl TaskState {
             let set = inner
                 .waitable_set
                 .expect("suspended task has no waitable set");
-            let ptr = Box::into_raw(Box::new(inner)) as usize;
 
-            unsafe { context_set(u32::try_from(ptr).unwrap()) }
+            SUSPENDED_TASK.set(Some(inner));
             CallbackCode::Wait.encode(set)
         }
     }

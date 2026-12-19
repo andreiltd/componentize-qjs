@@ -11,8 +11,9 @@ Convert JavaScript source code into
 
 `componentize-qjs` takes a JavaScript source file and a
 [WIT](https://component-model.bytecodealliance.org/design/wit.html) definition,
-and produces a standalone WebAssembly component that can run on any
-component-model runtime (e.g. [Wasmtime](https://wasmtime.dev/)).
+and produces a standalone WebAssembly component. By default it targets hosts
+with WASI 0.3 (Preview 3) and component-model async support, such as
+[Wasmtime](https://wasmtime.dev/). Use `--sync` for WASI 0.2 (Preview 2) hosts.
 
 Under the hood it:
 
@@ -29,8 +30,9 @@ Under the hood it:
 
 ## Prerequisites
 
-Rust **1.97** or later is required by Wasmtime (the `wasm32-wasip2` target also
-needs a recent toolchain for PIC support in wasi-libc).
+Installing from crates.io requires Rust **1.97** or later and uses bundled
+QuickJS runtimes. Building the default runtimes from source requires Rust
+**1.100** or later for the `wasm32-wasip3` target.
 
 ## Installation
 
@@ -45,8 +47,13 @@ This installs the `componentize-qjs` command.
 ### Rust CLI (from source)
 
 ```bash
+rustup target add wasm32-wasip2 wasm32-wasip3
 cargo install --path . --locked
 ```
+
+The build downloads WASI SDK 35 unless `WASI_SDK_PATH` points to an existing
+installation. For a sync-only build, install just `wasm32-wasip2` and pass
+`--no-default-features` to Cargo.
 
 ### Prebuilt CLI binaries
 
@@ -101,14 +108,19 @@ componentize-qjs --wit hello.wit --js hello.js -o hello.wasm
 **4. Run it:**
 
 ```bash
-wasmtime run --wasm component-model-async=y --invoke 'greet("World")' hello.wasm
+wasmtime run --wasm component-model-async=y --wasi p3=y --invoke 'greet("World")' hello.wasm
 # "Hello, World!"
 ```
 
-The built-in runtime published with componentize-qjs includes component-model
-async support. Pass `--sync` to embed the built-in non-async runtime instead,
-producing components that run on hosts without component-model async support. A
-custom runtime can also be supplied with `--runtime`.
+The default and `--opt-size` runtimes now import WASI 0.3 even when all your
+exports are synchronous. For a WASI 0.2-only host, build a synchronous WIT
+world with `--sync` (optionally with `--opt-size`). Runtime selection does
+not rewrite your WIT imports: if your world imports WASI 0.2 and you use the
+default runtime, the host must provide both versions.
+
+The componentizer no longer links a WASI Preview 1 adapter. Rebuild custom
+runtimes that import `wasi_snapshot_preview1`, even if their only import from
+that module is `reset_adapter_state`.
 
 ## CLI Reference
 
@@ -126,14 +138,14 @@ componentize-qjs [OPTIONS] --wit <WIT> --js <JS>
 | `--stub-wasi` | | Replace all WASI imports with trap stubs |
 | `--minify` | `-m` | Minify JS source before embedding |
 | `--opt-size` | | Use the built-in QuickJS runtime optimized for size |
-| `--sync` | | Use the built-in non-async runtime (combine with `--opt-size` for the non-async opt-size runtime) |
+| `--sync` | | Use the non-async WASI 0.2 runtime instead of WASI 0.3 |
 | `--runtime <PATH>` | | Custom QuickJS runtime Wasm module to embed |
 
 ### Cargo features
 
 | Feature | Effect |
 |---|---|
-| `component-model-async` | (default) Embed the component-model async runtime as the default built-in. The non-async runtime is always embedded and selectable via `--sync`. Disable to build a smaller binary with only the non-async runtime |
+| `component-model-async` | (default) Embed the WASI 0.3 runtimes alongside the WASI 0.2 sync runtimes. Disable to embed only the sync runtimes |
 | `opt-size` | Selects the bundled opt-size runtime when no runtime option is provided by the CLI or npm API |
 
 Build with features:
@@ -557,10 +569,9 @@ const { component } = await componentize({
 // component is a Buffer containing the WebAssembly component bytes
 ```
 
-Runtime selection is available through `optSize`, `sync`, `runtime`, or
-`runtimeBytes`. `optSize` and `sync` may be combined to select the non-async
-opt-size runtime, but neither can be combined with a custom `runtime`/`runtimeBytes`.
-The `runtime` option is a path to a custom QuickJS runtime Wasm module.
+Set `sync: true` to target WASI 0.2 instead of WASI 0.3. You can combine it with
+`optSize: true`. To supply a custom QuickJS runtime, use `runtime` (a Wasm file
+path) or `runtimeBytes` instead of `sync` and `optSize`.
 
 ## Acknowledgments
 

@@ -3,9 +3,9 @@
 
 mod common;
 
-use common::{TestCase, WasiCtxState, async_engine, wasi_wit_dir};
+use common::{TestCase, WasiCtxState, async_engine, wasi_linker, wasi_wit_dir};
 use wasmtime::Store;
-use wasmtime::component::{Linker, ResourceTable, Val};
+use wasmtime::component::{ResourceTable, Val};
 use wasmtime_wasi::WasiCtxBuilder;
 
 fn wasi_fixture(wit: &str) -> tempfile::TempDir {
@@ -70,8 +70,7 @@ async fn cancelling_import_releases_borrowed_resources_after_settlement() {
         .unwrap();
 
     let engine = async_engine();
-    let mut linker = Linker::new(engine);
-    wasmtime_wasi::p2::add_to_linker_async(&mut linker).unwrap();
+    let mut linker = wasi_linker(engine).unwrap();
     let mut service = linker.instance("test:loans/service").unwrap();
     service
         .resource(

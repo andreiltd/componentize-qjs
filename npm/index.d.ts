@@ -26,10 +26,7 @@ export interface ComponentizeOpts {
   disableGc?: boolean
   /** Use the built-in runtime optimized for smaller generated components */
   optSize?: boolean
-  /**
-   * Use the built-in non-async runtime, producing components that do not use
-   * the component-model async ABI
-   */
+  /** Use the WASI 0.2 runtime for hosts without WASI 0.3 or component-model async support */
   sync?: boolean
   /** Path to a custom QuickJS runtime Wasm module */
   runtime?: string

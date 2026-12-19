@@ -140,51 +140,33 @@ mod async_builtins {
     unsafe extern "C" {
         #[link_name = "[waitable-set-new]"]
         pub(crate) fn waitable_set_new() -> u32;
-
         #[link_name = "[waitable-join]"]
         pub(crate) fn waitable_join(waitable: u32, set: u32);
-
         #[link_name = "[waitable-set-drop]"]
         pub(crate) fn waitable_set_drop(set: u32);
-
         #[link_name = "[waitable-set-poll]"]
         #[allow(dead_code)]
         pub(crate) fn waitable_set_poll(set: u32, payload_addr: *mut u32) -> u32;
-
         #[link_name = "[waitable-set-wait]"]
         #[allow(dead_code)]
         pub(crate) fn waitable_set_wait(set: u32, payload_addr: *mut u32) -> u32;
-
         // A private, zero-sized stream used to notify another export task.
         #[link_name = "[stream-new-unit]"]
         pub(crate) fn stream_new_unit() -> u64;
         #[link_name = "[async-lower][stream-read-unit]"]
-        pub(crate) fn async_lower_stream_read_unit(stream: u32, ptr: *mut u8, count: usize) -> u32;
+        pub(crate) fn async_lower_stream_read_unit(s: u32, ptr: *mut u8, cnt: usize) -> u32;
         #[link_name = "[async-lower][stream-write-unit]"]
-        pub(crate) fn async_lower_stream_write_unit(
-            stream: u32,
-            ptr: *const u8,
-            count: usize,
-        ) -> u32;
+        pub(crate) fn async_lower_stream_write_unit(s: u32, ptr: *const u8, cnt: usize) -> u32;
         #[link_name = "[stream-cancel-read-unit]"]
         pub(crate) fn stream_cancel_read_unit(stream: u32) -> u32;
         #[link_name = "[stream-drop-readable-unit]"]
         pub(crate) fn stream_drop_readable_unit(stream: u32);
         #[link_name = "[stream-drop-writable-unit]"]
         pub(crate) fn stream_drop_writable_unit(stream: u32);
-
         #[link_name = "[subtask-drop]"]
         pub(crate) fn subtask_drop(task: u32);
-
         #[link_name = "[subtask-cancel]"]
         pub(crate) fn subtask_cancel(task: u32) -> u32;
-
-        #[link_name = "[context-get-0]"]
-        pub(crate) fn context_get() -> u32;
-
-        #[link_name = "[context-set-0]"]
-        pub(crate) fn context_set(value: u32);
-
         #[link_name = "[thread-yield]"]
         #[allow(dead_code)]
         pub(crate) fn thread_yield() -> u32;
@@ -263,14 +245,6 @@ mod async_builtins {
         async_disabled()
     }
 
-    pub(crate) unsafe fn context_get() -> u32 {
-        async_disabled()
-    }
-
-    pub(crate) unsafe fn context_set(_value: u32) {
-        async_disabled()
-    }
-
     pub(crate) unsafe fn task_cancel() {
         async_disabled()
     }
@@ -285,13 +259,6 @@ mod async_builtins {
 }
 
 pub(crate) use async_builtins::*;
-
-// WASI adapter state reset that is used during Wizer pre-initialization
-#[link(wasm_import_module = "wasi_snapshot_preview1")]
-unsafe extern "C" {
-    #[link_name = "reset_adapter_state"]
-    pub(crate) fn reset_adapter_state();
-}
 
 unsafe extern "C" {
     pub(crate) fn __wasilibc_reset_preopens();

@@ -40,7 +40,6 @@ tokio.workspace = true
 wit-parser.workspace = true
 wit-component = { version = "0.263", features = ["dummy-module"] }
 wit-dylib = "0.263"
-wasi-preview1-component-adapter-provider = "51.0.2"
 wasmtime.workspace = true
 wasmtime-wasi.workspace = true
 wasmtime-wizer = { version = "51.0.2", features = ["component-model", "wasmtime"] }

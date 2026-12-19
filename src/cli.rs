@@ -53,8 +53,7 @@ pub struct CliArgs {
     #[arg(long, conflicts_with = "runtime")]
     pub opt_size: bool,
 
-    /// Use the built-in non-async runtime, producing components that do not use
-    /// the component-model async ABI
+    /// Use the WASI 0.2 runtime for hosts without WASI 0.3 or component-model async support
     #[arg(long, conflicts_with = "runtime")]
     pub sync: bool,
 

@@ -2,14 +2,44 @@
 mod common;
 
 use std::fs;
+use std::path::Path;
 
 use predicates::prelude::*;
 use tempfile::TempDir;
 use wasmtime::Store;
-use wasmtime::component::{Component, Linker, ResourceTable, Val};
+use wasmtime::component::{Component, ResourceTable, Val};
 use wasmtime_wasi::WasiCtxBuilder;
 
-use common::{ComponentInstance, WasiCtxState, componentize_qjs, engine, run_cli_build};
+use common::{
+    ComponentInstance, WasiCtxState, componentize_qjs, engine, run_cli_build, wasi_linker,
+};
+
+const DEFAULT_WASI: &str = if cfg!(feature = "component-model-async") {
+    "@0.3."
+} else {
+    "@0.2."
+};
+
+/// With no guest imports, only the chosen runtime's WASI version should be needed.
+fn runtime_component(output: &Path, wasi: &str) -> Component {
+    let component = Component::new(engine(), fs::read(output).unwrap()).unwrap();
+    let ty = component.component_type();
+    let imports: Vec<_> = ty.imports(engine()).map(|(name, _)| name).collect();
+
+    assert!(
+        imports
+            .iter()
+            .any(|name| name.starts_with("wasi:cli/stdout@"))
+    );
+    assert!(
+        imports
+            .iter()
+            .all(|name| name.starts_with("wasi:") && name.contains(wasi)),
+        "expected only WASI {wasi} imports, got {imports:?}"
+    );
+
+    component
+}
 
 #[test]
 fn test_cli_help() {
@@ -74,8 +104,7 @@ fn test_cli_output() {
         &[],
     );
 
-    let wasm = fs::read(&output).unwrap();
-    let component = Component::new(engine(), wasm).expect("should compile component");
+    let component = runtime_component(&output, DEFAULT_WASI);
     assert!(
         component.get_export(None, "init").is_none(),
         "snapshot initialization must not be exposed at runtime"
@@ -160,8 +189,8 @@ fn test_cli_preserves_exports_with_initializer_like_names() {
     }
 }
 
-#[test]
-fn test_cli_defers_host_imports_until_runtime() {
+#[tokio::test]
+async fn test_cli_defers_host_imports_until_runtime() {
     let (output, _dir) = run_cli_build(
         r#"
             package local:test;
@@ -197,18 +226,21 @@ fn test_cli_defers_host_imports_until_runtime() {
         },
     );
 
-    let mut linker = Linker::new(engine);
-    wasmtime_wasi::p2::add_to_linker_sync(&mut linker).unwrap();
+    let mut linker = wasi_linker(engine).unwrap();
     let mut math = linker.instance("local:test/math").unwrap();
     math.func_wrap("add", |_, (a, b): (i32, i32)| Ok((a + b,)))
         .unwrap();
     math.func_wrap("multiply", |_, (a, b): (i32, i32)| Ok((a * b,)))
         .unwrap();
 
-    let instance = linker.instantiate(&mut store, &component).unwrap();
+    let instance = linker
+        .instantiate_async(&mut store, &component)
+        .await
+        .unwrap();
     let func = instance.get_func(&mut store, "double-add").unwrap();
     let mut results = [Val::S32(0)];
-    func.call(&mut store, &[Val::S32(4), Val::S32(5)], &mut results)
+    func.call_async(&mut store, &[Val::S32(4), Val::S32(5)], &mut results)
+        .await
         .unwrap();
 
     assert_eq!(results[0], Val::S32(18));
@@ -407,8 +439,9 @@ fn test_cli_stub_wasi() {
         &["--stub-wasi"],
     );
 
-    let wasm = fs::read(&output).unwrap();
-    let mut inst = ComponentInstance::from_wasm(wasm, vec![], vec![])
+    let component = Component::new(engine(), fs::read(output).unwrap()).unwrap();
+    assert_eq!(component.component_type().imports(engine()).len(), 0);
+    let mut inst = ComponentInstance::from_component(&component)
         .expect("should instantiate stubbed component");
 
     assert_eq!(inst.call1("add", &[Val::U32(3), Val::U32(4)]), Val::U32(7));
@@ -422,8 +455,8 @@ fn test_cli_opt_size_runtime() {
         &["--opt-size"],
     );
 
-    let wasm = fs::read(&output).unwrap();
-    let mut inst = ComponentInstance::from_wasm(wasm, vec![], vec![])
+    let component = runtime_component(&output, DEFAULT_WASI);
+    let mut inst = ComponentInstance::from_component(&component)
         .expect("should instantiate opt-size runtime component");
 
     assert_eq!(inst.call1("add", &[Val::U32(3), Val::U32(4)]), Val::U32(7));
@@ -437,8 +470,8 @@ fn test_cli_sync_runtime() {
         &["--sync"],
     );
 
-    let wasm = fs::read(&output).unwrap();
-    let mut inst = ComponentInstance::from_wasm(wasm, vec![], vec![])
+    let component = runtime_component(&output, "@0.2.");
+    let mut inst = ComponentInstance::from_component(&component)
         .expect("should instantiate non-async runtime component");
 
     assert_eq!(inst.call1("add", &[Val::U32(3), Val::U32(4)]), Val::U32(7));
@@ -452,8 +485,8 @@ fn test_cli_sync_opt_size_runtime() {
         &["--sync", "--opt-size"],
     );
 
-    let wasm = fs::read(&output).unwrap();
-    let mut inst = ComponentInstance::from_wasm(wasm, vec![], vec![])
+    let component = runtime_component(&output, "@0.2.");
+    let mut inst = ComponentInstance::from_component(&component)
         .expect("should instantiate non-async opt-size runtime component");
 
     assert_eq!(inst.call1("add", &[Val::U32(3), Val::U32(4)]), Val::U32(7));
@@ -462,33 +495,17 @@ fn test_cli_sync_opt_size_runtime() {
 #[test]
 fn test_cli_custom_runtime_file() {
     let dir = TempDir::new().unwrap();
-    let wit_path = dir.path().join("test.wit");
-    let js_path = dir.path().join("test.js");
-    let output = dir.path().join("output.wasm");
     let runtime_path = dir.path().join("runtime.wasm");
-
-    fs::write(
-        &wit_path,
-        "package test:runtime;\nworld runtime { export add: func(a: u32, b: u32) -> u32; }",
-    )
-    .unwrap();
-    fs::write(&js_path, "export function add(a, b) { return a + b; }").unwrap();
     fs::write(&runtime_path, componentize_qjs::default_runtime_wasm()).unwrap();
 
-    componentize_qjs()
-        .arg("--wit")
-        .arg(&wit_path)
-        .arg("--js")
-        .arg(&js_path)
-        .arg("--output")
-        .arg(&output)
-        .arg("--runtime")
-        .arg(&runtime_path)
-        .assert()
-        .success();
+    let (output, _dir) = run_cli_build(
+        "package test:runtime;\nworld runtime { export add: func(a: u32, b: u32) -> u32; }",
+        "export function add(a, b) { return a + b; }",
+        &["--runtime", runtime_path.to_str().unwrap()],
+    );
 
-    let wasm = fs::read(&output).unwrap();
-    let mut inst = ComponentInstance::from_wasm(wasm, vec![], vec![])
+    let component = runtime_component(&output, DEFAULT_WASI);
+    let mut inst = ComponentInstance::from_component(&component)
         .expect("should instantiate custom runtime component");
 
     assert_eq!(inst.call1("add", &[Val::U32(3), Val::U32(4)]), Val::U32(7));

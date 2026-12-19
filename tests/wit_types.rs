@@ -631,12 +631,7 @@ fn test_result_throw_error_compatibility() {
     );
 
     let mut inst = build();
-    let (instance, store) = inst.parts();
-    let func = instance
-        .get_func(&mut *store, "plain-error-traps")
-        .expect("plain-error-traps export not found");
-    let mut results = [Val::Bool(false)];
-    func.call(&mut *store, &[], &mut results)
+    inst.try_call("plain-error-traps", &[], 1)
         .expect_err("ordinary Error should trap for non-string result errors");
 }
 
@@ -1012,12 +1007,7 @@ fn test_malformed_tagged_values_trap() {
         "throwing-option-payload",
         "bad-result-tag",
     ] {
-        let (inner, store) = instance.parts();
-        let func = inner
-            .get_func(&mut *store, name)
-            .unwrap_or_else(|| panic!("{name} export not found"));
-        let mut results = [Val::Bool(false)];
-        let result = func.call(&mut *store, &[], &mut results);
+        let result = instance.try_call(name, &[], 1);
         assert!(result.is_err(), "{name} should trap");
     }
 }

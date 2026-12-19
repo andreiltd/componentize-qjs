@@ -248,7 +248,6 @@ fn init_js(
     })?;
 
     unsafe {
-        abi::reset_adapter_state();
         abi::__wasilibc_reset_preopens();
     }
 

@@ -14,7 +14,7 @@ use anyhow::{Context, Result, anyhow};
 use bytes::Bytes;
 use resolver::Resolver;
 use stubwasi::{stub_internal_imports, stub_wasi_imports};
-use wasi_preview1_component_adapter_provider::WASI_SNAPSHOT_PREVIEW1_REACTOR_ADAPTER;
+use wasmparser::{Parser, Payload};
 use wasmtime::component::{Component as WasmtimeComponent, Linker, ResourceTable};
 use wasmtime::{Config, Engine, Store};
 use wasmtime_wasi::p2::pipe::{MemoryInputPipe, MemoryOutputPipe};
@@ -69,21 +69,19 @@ pub struct ComponentizeOpts<'a> {
 pub enum Runtime<'a> {
     /// Standard runtime optimized for speed.
     ///
-    /// Built with component-model async support when the `component-model-async`
-    /// feature is enabled (the default); otherwise this is the non-async runtime.
+    /// Uses WASI 0.3 with `component-model-async` (the default), otherwise WASI 0.2.
     Default,
     /// Runtime optimized for smaller generated components.
     ///
-    /// Built with component-model async support when the `component-model-async`
-    /// feature is enabled (the default); otherwise this is the non-async runtime.
+    /// Uses WASI 0.3 with `component-model-async` (the default), otherwise WASI 0.2.
     OptSize,
-    /// Non-async runtime optimized for speed.
+    /// Non-async WASI 0.2 runtime optimized for speed.
     ///
     /// Produces components that do not use the component-model async ABI, so they
     /// run on hosts without async support. Always available regardless of Cargo
     /// features.
     DefaultSync,
-    /// Non-async runtime optimized for smaller generated components.
+    /// Non-async WASI 0.2 runtime optimized for smaller generated components.
     ///
     /// Produces components that do not use the component-model async ABI, so they
     /// run on hosts without async support. Always available regardless of Cargo
@@ -127,8 +125,16 @@ pub async fn componentize(opts: &ComponentizeOpts<'_>) -> Result<Vec<u8>> {
     let world_id = resolve.select_world(&[pkg_id], opts.world_name)?;
 
     let resolver = module_resolution(opts)?;
-    let (mut wit_dylib, wit_metadata) = wit_dylib::create_with_metadata(&resolve, world_id, None)
-        .context("failed to generate wit-dylib library")?;
+    let runtime = runtime_wasm(opts.runtime);
+    let mut bindings = wit_dylib::DylibOpts {
+        stack_pointer: runtime_stack_pointer(runtime)?,
+        ..Default::default()
+    };
+
+    let (mut wit_dylib, wit_metadata) =
+        wit_dylib::create_with_metadata(&resolve, world_id, Some(&mut bindings))
+            .context("failed to generate wit-dylib library")?;
+
     let shim = codegen::generate_shim(&resolve, &wit_metadata);
 
     // Keep exact versioned names; the linker doesn't emit canonical names either.
@@ -142,16 +148,8 @@ pub async fn componentize(opts: &ComponentizeOpts<'_>) -> Result<Vec<u8>> {
 
     let mut linker = wit_component::Linker::default();
     linker.encoder().validate(true);
-    linker.library(
-        "componentize_qjs_runtime.wasm",
-        runtime_wasm(opts.runtime),
-        false,
-    )?;
+    linker.library("componentize_qjs_runtime.wasm", runtime, false)?;
     linker.library("wit-dylib.wasm", &wit_dylib, false)?;
-    linker.encoder().adapter(
-        "wasi_snapshot_preview1",
-        WASI_SNAPSHOT_PREVIEW1_REACTOR_ADAPTER,
-    )?;
 
     let pre_wizer_component = linker
         .encode()
@@ -174,6 +172,34 @@ pub async fn componentize(opts: &ComponentizeOpts<'_>) -> Result<Vec<u8>> {
     }
 
     postprocess::cleanup(&component).context("failed to clean up snapshotted component")
+}
+
+/// Infer the stack pointer ABI from the runtime, including custom runtimes.
+/// WASIp3 uses task context instead of WASIp2's shared global.
+fn runtime_stack_pointer(wasm: &[u8]) -> Result<wit_dylib::StackPointer> {
+    for payload in Parser::new(0).parse_all(wasm) {
+        let Payload::ImportSection(imports) = payload? else {
+            continue;
+        };
+
+        for import in imports.into_imports() {
+            let import = import?;
+
+            if matches!(
+                (import.module, import.name),
+                (
+                    "env",
+                    "__wasm_get_stack_pointer" | "__wasm_set_stack_pointer"
+                )
+            ) {
+                return Ok(wit_dylib::StackPointer::TaskContext);
+            }
+        }
+
+        break;
+    }
+
+    Ok(wit_dylib::StackPointer::Global)
 }
 
 fn module_resolution(opts: &ComponentizeOpts<'_>) -> Result<Option<Resolver>> {
