@@ -10,7 +10,7 @@ mod helpers;
 use crate::CtxExt;
 use crate::abi::{CopyResult, is_blocked_raw, unpack_copy_result};
 use crate::buffer::BufferGuard;
-use crate::endpoint::CopyEnd;
+use crate::endpoint::{CopyEnd, EndpointError};
 use crate::task::Pending;
 use crate::trivia::resolve_alias;
 use crate::typed_array;
@@ -147,9 +147,65 @@ pub(crate) fn make_stream<'js>(ctx: Ctx<'js>, type_index: u32) -> rquickjs::Resu
     Ok(result.into_value())
 }
 
+/// `wit-dylib` can emit separate metadata entries for root and interface
+/// exports. Compare their payloads structurally, keeping resources nominal.
+struct PayloadType(Type);
+
+impl PartialEq for PayloadType {
+    fn eq(&self, other: &Self) -> bool {
+        let a = resolve_alias(self.0);
+        let b = resolve_alias(other.0);
+
+        if a == b {
+            return true;
+        }
+
+        match (a, b) {
+            (Type::Record(a), Type::Record(b)) => {
+                let field = |(name, ty)| (name, Self(ty));
+                a.fields().map(field).eq(b.fields().map(field))
+            }
+            (Type::Variant(a), Type::Variant(b)) => {
+                let case = |(name, ty): (_, Option<Type>)| (name, ty.map(Self));
+                a.cases().map(case).eq(b.cases().map(case))
+            }
+            (Type::Flags(a), Type::Flags(b)) => a.names().eq(b.names()),
+            (Type::Enum(a), Type::Enum(b)) => a.names().eq(b.names()),
+            (Type::Tuple(a), Type::Tuple(b)) => a.types().map(Self).eq(b.types().map(Self)),
+            (Type::Option(a), Type::Option(b)) => Self(a.ty()) == Self(b.ty()),
+            (Type::Result(a), Type::Result(b)) => {
+                a.ok().map(Self) == b.ok().map(Self) && a.err().map(Self) == b.err().map(Self)
+            }
+            (Type::List(a), Type::List(b)) => Self(a.ty()) == Self(b.ty()),
+            (Type::FixedLengthList(a), Type::FixedLengthList(b)) => {
+                a.len() == b.len() && Self(a.ty()) == Self(b.ty())
+            }
+            (Type::Map(a), Type::Map(b)) => {
+                Self(a.key_type()) == Self(b.key_type())
+                    && Self(a.value_type()) == Self(b.value_type())
+            }
+            (Type::Future(a), Type::Future(b)) => a.ty().map(Self) == b.ty().map(Self),
+            (Type::Stream(a), Type::Stream(b)) => a.ty().map(Self) == b.ty().map(Self),
+            _ => false,
+        }
+    }
+}
+
+/// Transfer a stream handle without reading or adapting the stream.
+pub(crate) fn transfer_stream(
+    ctx: &Ctx<'_>,
+    end: &mut CopyEnd,
+    ty: Stream,
+) -> Result<u32, EndpointError> {
+    end.begin_transfer_if(|index| {
+        index as usize == ty.index()
+            || ctx.wit().stream(index as usize).ty().map(PayloadType) == ty.ty().map(PayloadType)
+    })
+}
+
 pub(crate) fn lower_iterable<'js>(
     ctx: &Ctx<'js>,
-    type_index: u32,
+    ty: Stream,
     iterable: Value<'js>,
 ) -> rquickjs::Result<u32> {
     if !ctx.task().is_active() {
@@ -162,10 +218,10 @@ pub(crate) fn lower_iterable<'js>(
     let wit: Object = ctx.globals().get("wit")?;
     let stream: Function = wit.get("Stream")?;
     let from: Function = stream.get("from")?;
-    let pair: Object = from.call((iterable, type_index))?;
+    let pair: Object = from.call((iterable, ty.index() as u32))?;
     let readable: Value = pair.get("readable")?;
     let readable = Class::<StreamReadable>::from_value(&readable)?;
-    let handle = readable.borrow_mut().end.begin_transfer(type_index)?;
+    let handle = transfer_stream(ctx, &mut readable.borrow_mut().end, ty)?;
 
     Ok(handle)
 }

@@ -2974,6 +2974,132 @@ async fn test_host_stream_to_guest() {
     assert_eq!(count, 5);
 }
 
+/// A root export can hand an unread stream back through an interface export.
+#[tokio::test]
+async fn test_stream_forwarding_across_exports() {
+    let mut instance = TestCase::new()
+        .wit(
+            r#"
+            package test:relay;
+
+            interface pipe {
+                emit: func() -> stream<u8>;
+            }
+
+            world relay {
+                export take: func(data: stream<u8>);
+                export pipe;
+            }
+            "#,
+        )
+        .script(
+            r#"
+            let held;
+            export function take(data) { held = data; }
+            export const pipe = { emit() { return held; } };
+            "#,
+        )
+        .build_async()
+        .await
+        .unwrap();
+
+    let (inst, store) = instance.parts();
+    let take = inst
+        .get_typed_func::<(StreamReader<u8>,), ()>(&mut *store, "take")
+        .unwrap();
+    let pipe = inst
+        .get_export_index(&mut *store, None, "test:relay/pipe")
+        .unwrap();
+    let emit = inst
+        .get_export_index(&mut *store, Some(&pipe), "emit")
+        .unwrap();
+    let emit = inst
+        .get_typed_func::<(), (StreamReader<u8>,)>(&mut *store, emit)
+        .unwrap();
+
+    let input = StreamReader::new(&mut *store, ByteProducer::new(vec![1, 2, 3, 4, 5])).unwrap();
+    take.call_async(&mut *store, (input,)).await.unwrap();
+    let (output,) = emit.call_async(&mut *store, ()).await.unwrap();
+
+    let bytes = Arc::new(Mutex::new(Vec::new()));
+    output
+        .pipe(
+            &mut *store,
+            StreamCollector {
+                values: Arc::clone(&bytes),
+                expected: 5,
+            },
+        )
+        .unwrap();
+
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        store.run_concurrent(async |_| {
+            while bytes.lock().unwrap().len() < 5 {
+                tokio::task::yield_now().await;
+            }
+        }),
+    )
+    .await
+    .expect("forwarded stream stalled")
+    .unwrap();
+
+    assert_eq!(*bytes.lock().unwrap(), [1, 2, 3, 4, 5]);
+}
+
+/// A nested element alias does not change a stream's payload type.
+#[tokio::test]
+async fn test_stream_forwarding_with_nested_alias() {
+    let mut instance = TestCase::new()
+        .wit(
+            r#"
+            package test:aliases;
+            world aliases {
+                type octet = u8;
+                export forward: func(data: stream<list<octet>>) -> stream<list<u8>>;
+            }
+            "#,
+        )
+        .script("export function forward(data) { return data; }")
+        .build_async()
+        .await
+        .unwrap();
+
+    let (inst, store) = instance.parts();
+    let forward = inst
+        .get_typed_func::<(StreamReader<Vec<u8>>,), (StreamReader<Vec<u8>>,)>(
+            &mut *store,
+            "forward",
+        )
+        .unwrap();
+    let input = StreamReader::new(&mut *store, EmptyProducer::<Vec<u8>>::new()).unwrap();
+    let (mut output,) = forward.call_async(&mut *store, (input,)).await.unwrap();
+
+    output.close(store).unwrap();
+}
+
+/// Payloads with identical ABI layouts are not necessarily the same WIT type.
+#[tokio::test]
+async fn test_stream_forwarding_rejects_different_payloads() {
+    let mut instance = TestCase::new()
+        .wit(
+            r#"package test:mismatch;
+            world mismatch { export forward: func(data: stream<u8>) -> stream<s8>; }"#,
+        )
+        .script("export function forward(data) { return data; }")
+        .build_async()
+        .await
+        .unwrap();
+
+    let (inst, store) = instance.parts();
+    let forward = inst
+        .get_typed_func::<(StreamReader<u8>,), (StreamReader<i8>,)>(&mut *store, "forward")
+        .unwrap();
+    let input = StreamReader::new(&mut *store, ByteProducer::new(vec![255])).unwrap();
+
+    assert!(forward.call_async(store, (input,)).await.is_err());
+}
+
 #[tokio::test]
 async fn test_pending_export_is_settled_by_a_sibling_export() {
     let component = TestCase::new()
