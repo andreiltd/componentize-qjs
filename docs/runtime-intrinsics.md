@@ -79,6 +79,15 @@ For a JS `async` function the call Promise settles first. In both cases
 lowering checks for an explicit endpoint before adapting a payload, so a
 numeric payload cannot be mistaken for a canonical handle.
 
+The standalone `--coop-threads` runtime also activates a task for a synchronous
+export. `wit-dylib` lowers the result after the JS call, so the task stays active
+through result getters and stream/future adaptation. When the last result value
+has been lowered, the runtime releases incoming borrows and drains ready jobs.
+It moves any blocked operations and their waitable set to a detached cooperative
+thread before canonical post-return, where host calls are forbidden. The thread
+waits outside QuickJS and exits when no operations remain. Async exports still
+use callbacks, with suspended state in WASI libc's per-task context slot.
+
 ---
 
 ## `globalThis.wit` : Public Stream/Future API
@@ -105,8 +114,9 @@ type exists.
 
 WIT function boundaries use this adapter automatically. When a JavaScript
 iterable is passed to or returned from a WIT function, the expected stream type
-comes from that function's signature. Iterable adaptation must happen while an
-async component call is active.
+comes from that function's signature. Iterable adaptation requires an active
+task: an async export in the bundled runtimes, or either kind of export in the
+cooperative runtime.
 
 ### `wit.Future(type)`
 

@@ -1,7 +1,10 @@
 //! Async task state management for inflight export calls.
 #![allow(unsafe_code)]
 
-use std::cell::{Cell, RefCell};
+#[cfg(all(feature = "coop-threads", target_env = "p3"))]
+pub(crate) mod coop;
+
+use std::cell::RefCell;
 use std::rc::{Rc, Weak};
 use wit_dylib_ffi::ExportFunction;
 
@@ -19,7 +22,7 @@ use crate::module::execute_pending_job;
 use crate::resources::drain_resource_drops;
 use crate::result::ResultBoundary;
 use crate::streams::{self, StreamReadable, StreamWritable};
-use crate::{QjsCallContext, with_ctx};
+use crate::{JsState, QjsCallContext, with_ctx};
 
 /// A pending async operation awaiting a callback event.
 ///
@@ -155,7 +158,7 @@ impl ExportCompletion {
 /// Inflight operations for one export. Every pending handle is joined to the
 /// waitable set until it is removed or temporarily unjoined for cancellation.
 #[derive(Default)]
-struct TaskInner {
+pub(crate) struct TaskInner {
     completion: Rc<RefCell<ExportCompletion>>,
     pending: DetHashMap<u32, PendingEntry>,
     waitable_set: Option<u32>,
@@ -255,13 +258,31 @@ impl TaskInner {
     }
 }
 
-thread_local! {
-    // wasm32-wasip3 reserves context slot 0 for the stack pointer. Its task
-    // hook switches TLS when an async export suspends or resumes.
-    static SUSPENDED_TASK: Cell<Option<TaskInner>> = const { Cell::new(None) };
+#[cfg(not(all(feature = "coop-threads", target_env = "p3")))]
+mod suspended {
+    use super::TaskInner;
+    use std::cell::Cell;
+
+    thread_local! {
+        // Rust's self-contained WASIp3 libc switches TLS on callback entry.
+        static TASK: Cell<Option<TaskInner>> = const { Cell::new(None) };
+    }
+
+    /// Leave the pending operations with the implicit thread.
+    pub(crate) fn save(task: TaskInner) {
+        TASK.set(Some(task));
+    }
+
+    /// Recover the task belonging to the current callback.
+    pub(crate) fn take() -> TaskInner {
+        TASK.take().expect("missing suspended task state")
+    }
 }
 
-/// State of the async export currently running in QuickJS.
+#[cfg(all(feature = "coop-threads", target_env = "p3"))]
+use coop as suspended;
+
+/// State of the export currently running in QuickJS.
 #[derive(JsLifetime)]
 pub(crate) struct TaskState(RefCell<Option<TaskInner>>);
 
@@ -300,13 +321,17 @@ impl TaskState {
 
     /// Initialize a fresh task state for a new async export call.
     pub(crate) fn init(&self, export_call: Box<QjsCallContext>) {
-        let mut inner = self.0.borrow_mut();
-        assert!(inner.is_none(), "task state already active");
-
-        *inner = Some(TaskInner {
+        self.activate(TaskInner {
             export_call: Some(export_call),
             ..TaskInner::default()
         });
+    }
+
+    /// Install one task for the duration of a run through the JS job queue.
+    fn activate(&self, inner: TaskInner) {
+        let mut state = self.0.borrow_mut();
+        assert!(state.is_none(), "task state already active");
+        *state = Some(inner);
     }
 
     pub(crate) fn completion(&self) -> Weak<RefCell<ExportCompletion>> {
@@ -326,10 +351,7 @@ impl TaskState {
 
     /// Restore the calling task's state when its callback resumes.
     pub(crate) fn restore(&self) {
-        let inner = SUSPENDED_TASK.take().expect("missing suspended task state");
-        let mut state = self.0.borrow_mut();
-        assert!(state.is_none(), "task state already active");
-        *state = Some(inner);
+        self.activate(suspended::take());
     }
 
     /// Request cancellation without releasing buffers still owned by the host.
@@ -453,21 +475,39 @@ impl TaskState {
         });
     }
 
-    /// Drain the QuickJS job queue and either finish or suspend the export.
-    ///
-    /// Keep suspended state local to the task so sibling exports can run.
-    pub(crate) fn poll(&self) -> u32 {
-        with_ctx(|ctx| {
+    /// Return a canonical callback code and keep suspended state local to this task.
+    pub(crate) fn poll() -> u32 {
+        let Some(inner) = Self::run_until_blocked() else {
+            return CallbackCode::Exit.encode(0);
+        };
+
+        let set = inner
+            .waitable_set
+            .expect("suspended task has no waitable set");
+
+        suspended::save(inner);
+        CallbackCode::Wait.encode(set)
+    }
+
+    /// Drain ready jobs and leave QuickJS before starting any console writer.
+    fn run_until_blocked() -> Option<TaskInner> {
+        let state = JsState::get();
+        let pending = state.with_ctx(|ctx| {
+            let task = ctx.task();
+
             loop {
                 while execute_pending_job(ctx).expect("QuickJS job failed") {
                     drain_resource_drops(ctx);
                 }
+
                 drain_resource_drops(ctx);
+
                 // A sibling may have run our settlement callback. Lower and return
                 // the result here, with the owning task restored as the active task.
-                let completed = self.with(|inner| inner.completion.borrow_mut().result.take());
+                let completed = task.with(|inner| inner.completion.borrow_mut().result.take());
+
                 if let Some((func, value, rejected)) = completed {
-                    if !self.is_cancelling() {
+                    if !task.is_cancelling() {
                         let boundary = ResultBoundary::new(func.result());
                         let value = value.restore(ctx).expect("export result restore failed");
                         let value = if rejected {
@@ -482,7 +522,7 @@ impl TaskState {
                             call.push_async_result(ctx, func.result(), value);
                         }
 
-                        self.finish_export();
+                        task.finish_export();
                         func.call_task_return(&mut call);
                         call.complete_transfers(1);
                     }
@@ -492,16 +532,26 @@ impl TaskState {
                 }
                 break;
             }
+
+            task.suspend_or_finish(ctx)
         });
 
+        state.console.start_writer();
+
+        pending
+    }
+
+    /// Detach pending operations from the shared context, or release a finished task.
+    fn suspend_or_finish(&self, ctx: &Ctx<'_>) -> Option<TaskInner> {
         let mut inner = self.0.borrow_mut().take().expect("no active task state");
 
         if !inner.returned && !inner.cancel {
             inner.arm_wakeup();
         }
+
         if inner.pending.is_empty() && (inner.returned || inner.cancel) {
             drop(inner.export_call.take());
-            with_ctx(drain_resource_drops);
+            drain_resource_drops(ctx);
 
             if inner.cancel && !inner.returned {
                 unsafe { task_cancel() };
@@ -510,14 +560,9 @@ impl TaskState {
             if let Some(set) = inner.waitable_set.take() {
                 unsafe { waitable_set_drop(set) }
             }
-            CallbackCode::Exit.encode(0)
+            None
         } else {
-            let set = inner
-                .waitable_set
-                .expect("suspended task has no waitable set");
-
-            SUSPENDED_TASK.set(Some(inner));
-            CallbackCode::Wait.encode(set)
+            Some(inner)
         }
     }
 }

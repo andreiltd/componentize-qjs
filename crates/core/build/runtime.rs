@@ -17,7 +17,7 @@ const BINARYEN_DL_URL: &str = "https://github.com/WebAssembly/binaryen/releases/
 pub const RUNTIME_AUDITABLE_ENV: &str = "COMPONENTIZE_QJS_RUNTIME_AUDITABLE";
 const MAX_ARCHIVE_BYTES: u64 = 1_000_000_000;
 
-/// Description of one embedded runtime artifact.
+/// Description of one runtime artifact.
 ///
 /// `fallback_const` is used for async constants when the async Cargo feature is
 /// disabled; in that configuration they alias the corresponding sync runtime.
@@ -27,59 +27,80 @@ pub struct RuntimeBuild {
     pub name: &'static str,
     /// Stable artifact filename, independent of Cargo's OUT_DIR layout.
     pub filename: &'static str,
-    /// Constant emitted when the artifact is embedded.
-    pub const_name: &'static str,
+    /// Constant emitted by Cargo, or `None` for a standalone artifact.
+    pub const_name: Option<&'static str>,
     /// Whether this artifact is optimized for size rather than speed.
     pub optimize_size: bool,
     /// Whether this artifact requires component-model async support.
     pub async_support: bool,
+    /// Whether to link the WASIp3 runtime with cooperative pthreads.
+    pub coop_threads: bool,
     /// Sync constant used when async embedding is disabled.
     pub fallback_const: Option<&'static str>,
 }
 
-/// All runtime artifacts in generated-constant order.
-pub const RUNTIME_BUILDS: [RuntimeBuild; 4] = [
+/// All runtime artifacts, with sync constants preceding their async aliases.
+pub const RUNTIME_BUILDS: [RuntimeBuild; 5] = [
     RuntimeBuild {
         name: "default-sync",
         filename: "runtime-sync.wasm",
-        const_name: "DEFAULT_SYNC_RUNTIME_WASM",
+        const_name: Some("DEFAULT_SYNC_RUNTIME_WASM"),
         optimize_size: false,
         async_support: false,
+        coop_threads: false,
         fallback_const: None,
     },
     RuntimeBuild {
         name: "opt-size-sync",
         filename: "runtime-opt-size-sync.wasm",
-        const_name: "OPT_SIZE_SYNC_RUNTIME_WASM",
+        const_name: Some("OPT_SIZE_SYNC_RUNTIME_WASM"),
         optimize_size: true,
         async_support: false,
+        coop_threads: false,
         fallback_const: None,
     },
     RuntimeBuild {
         name: "default",
         filename: "runtime.wasm",
-        const_name: "DEFAULT_RUNTIME_WASM",
+        const_name: Some("DEFAULT_RUNTIME_WASM"),
         optimize_size: false,
         async_support: true,
+        coop_threads: false,
         fallback_const: Some("DEFAULT_SYNC_RUNTIME_WASM"),
     },
     RuntimeBuild {
         name: "opt-size",
         filename: "runtime-opt-size.wasm",
-        const_name: "OPT_SIZE_RUNTIME_WASM",
+        const_name: Some("OPT_SIZE_RUNTIME_WASM"),
         optimize_size: true,
         async_support: true,
+        coop_threads: false,
         fallback_const: Some("OPT_SIZE_SYNC_RUNTIME_WASM"),
     },
+    RuntimeBuild {
+        name: "coop-threads",
+        filename: "runtime-coop-threads.wasm",
+        const_name: None,
+        optimize_size: false,
+        async_support: true,
+        coop_threads: true,
+        fallback_const: None,
+    },
 ];
+
+/// Select the artifacts needed to embed the enabled built-in runtimes.
+pub fn builtin_builds(async_support: bool) -> Vec<RuntimeBuild> {
+    RUNTIME_BUILDS
+        .into_iter()
+        .filter(|build| build.const_name.is_some() && (async_support || !build.async_support))
+        .collect()
+}
 
 /// Options common to explicit preparation and automatic source builds.
 #[derive(Clone, Copy, Debug)]
 pub struct RuntimeOptions {
     /// Optimize the Rust/C runtime and run wasm-opt.
     pub release: bool,
-    /// Include the two async artifacts in addition to the sync variants.
-    pub async_support: bool,
     /// Build through cargo-auditable to retain dependency metadata.
     pub auditable: bool,
 }
@@ -98,14 +119,20 @@ impl CargoProfile {
     }
 
     /// Link a relocatable runtime with the requested optimization objective.
-    fn runtime_rustflags(&self, optimize_size: bool) -> String {
-        let flags = "-Clink-arg=-shared -Clink-arg=-Wl,--no-entry -Clink-arg=-Wl,--allow-undefined";
+    fn runtime_rustflags(&self, optimize_size: bool) -> Vec<String> {
+        let mut flags = vec![
+            "-Clink-arg=-shared".into(),
+            "-Clink-arg=-Wl,--no-entry".into(),
+            "-Clink-arg=-Wl,--allow-undefined".into(),
+        ];
 
-        match (self.release, optimize_size) {
-            (true, true) => format!("{flags} -Clto=fat -Copt-level=z"),
-            (true, false) => format!("{flags} -Clto=fat -Copt-level=3"),
-            (false, _) => flags.to_string(),
+        if self.release {
+            let level = if optimize_size { "z" } else { "3" };
+            flags.push("-Clto=fat".into());
+            flags.push(format!("-Copt-level={level}"));
         }
+
+        flags
     }
 
     /// Compile QuickJS C sources as position-independent code.
@@ -176,6 +203,7 @@ pub fn prepare(
     runtime_dir: &Path,
     out_dir: &Path,
     build_dir: &Path,
+    builds: &[RuntimeBuild],
     options: RuntimeOptions,
 ) -> Result<()> {
     if !runtime_dir.join("src").is_dir() {
@@ -198,11 +226,7 @@ pub fn prepare(
     let profile = CargoProfile::new(options.release);
     let target_dirs = RuntimeTargetDirs::new(&build_dir);
 
-    for build in RUNTIME_BUILDS {
-        if build.async_support && !options.async_support {
-            continue;
-        }
-
+    for &build in builds {
         build_runtime(
             &runtime_dir,
             &out_dir,
@@ -251,7 +275,7 @@ fn build_runtime(
 
     if build.async_support {
         // wit-component uses this export to allocate the library's TLS slot.
-        rustflags.push_str(" -Clink-arg=-Wl,--export=__wasm_library_tls_info");
+        rustflags.push("-Clink-arg=-Wl,--export=__wasm_library_tls_info".into());
     }
 
     let clang = executable(&wasi_sdk, "bin/clang");
@@ -270,13 +294,11 @@ fn build_runtime(
         .arg("--package=componentize-qjs-runtime")
         .arg("--no-default-features")
         .env("CARGO_TARGET_DIR", target_dir)
-        .env(format!("CARGO_TARGET_{upcase}_RUSTFLAGS"), rustflags)
         .env(format!("CARGO_TARGET_{upcase}_LINKER"), &clang)
         .env(format!("CFLAGS_{}", target.replace('-', "_")), cflags)
         .env(format!("CC_{}", target.replace('-', "_")), &clang)
         .env("WASI_SDK_PATH", &wasi_sdk)
-        .env("WASI_SDK", &wasi_sdk)
-        .env_remove("CARGO_ENCODED_RUSTFLAGS");
+        .env("WASI_SDK", &wasi_sdk);
 
     profile.configure_nested_build(&mut cargo);
 
@@ -284,9 +306,27 @@ fn build_runtime(
         cargo.arg("--release");
     }
 
-    if build.async_support {
+    if build.coop_threads {
+        // SDK 35 enables cooperative pthreads in its default WASIp3 sysroot.
+        // Isolate the archive so rustc's -lc can't pick libc.so for our shared runtime.
+        let libc = wasi_sdk.join("share/wasi-sysroot/lib/wasm32-wasip3/libc.a");
+        fs::create_dir_all(target_dir)?;
+        fs::copy(&libc, target_dir.join("libc.a"))
+            .with_context(|| format!("Failed to stage {}", libc.display()))?;
+
+        rustflags.extend([
+            "-Clink-self-contained=no".into(),
+            "-Clink-arg=-Wl,--export=__wasm_task_hook".into(),
+            format!("-Lnative={}", target_dir.display()),
+        ]);
+
+        cargo.arg("--features").arg("coop-threads");
+    } else if build.async_support {
         cargo.arg("--features").arg("component-model-async");
     }
+
+    // Cargo's unit separator keeps paths containing spaces in a single argument.
+    cargo.env("CARGO_ENCODED_RUSTFLAGS", rustflags.join("\x1f"));
 
     eprintln!("Building {} runtime: {cargo:?}", build.name);
     let status = cargo.status().context("Failed to run cargo build")?;
@@ -575,6 +615,12 @@ mod tests {
 
         for build in RUNTIME_BUILDS {
             assert!(filenames.insert(build.filename));
+
+            let Some(const_name) = build.const_name else {
+                assert!(build.fallback_const.is_none());
+                continue;
+            };
+
             assert!(variants.insert((build.async_support, build.optimize_size)));
 
             if let Some(fallback) = build.fallback_const {
@@ -587,7 +633,7 @@ mod tests {
                 assert!(!build.async_support);
             }
 
-            assert!(constants.insert(build.const_name));
+            assert!(constants.insert(const_name));
         }
 
         assert_eq!(variants.len(), 4);
@@ -609,12 +655,12 @@ mod tests {
         assert!(
             release
                 .runtime_rustflags(false)
-                .ends_with("-Clto=fat -Copt-level=3")
+                .ends_with(&["-Clto=fat".into(), "-Copt-level=3".into()])
         );
         assert!(
             release
                 .runtime_rustflags(true)
-                .ends_with("-Clto=fat -Copt-level=z")
+                .ends_with(&["-Clto=fat".into(), "-Copt-level=z".into()])
         );
         assert_eq!(release.runtime_cflags(false), "-fPIC -O3");
         assert_eq!(release.runtime_cflags(true), "-fPIC -Oz");

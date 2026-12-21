@@ -336,6 +336,39 @@ class Counter {
 export const counterApi = { Counter };
 ```
 
+### Background work from synchronous exports
+
+Prefer `async func` when you control the WIT. If an existing interface requires
+a synchronous `func` to return a future or stream before its producer finishes,
+use the standalone WASI 0.3 runtime. Pull it from GHCR with `wkg`. For a pinned
+build, replace `latest` with the componentizer version without the leading `v`.
+
+```bash
+wkg oci pull ghcr.io/andreiltd/componentize-qjs/componentize-qjs-runtime-coop-threads:latest \
+    -o runtime-coop-threads.wasm
+componentize-qjs --runtime runtime-coop-threads.wasm \
+    --wit mini.wit --js guest.js -o mini.wasm
+```
+
+To build from this checkout instead, run `cargo run --locked -p xtask -- --coop-threads`
+and pass `target/runtime/runtime-coop-threads.wasm` to `--runtime`.
+
+For example, `write-via-stream: func(data: stream<u8>, offset: u64) ->
+future<result<_, string>>` can return a readable future immediately. The runtime
+drains ready JavaScript jobs and starts a cooperative worker only if operations
+are still pending. The worker can finish reading `data` and writing the future
+without a `tick()` export. It does not execute JavaScript in parallel or extend
+the lifetime of borrowed resources.
+
+**Host requirement:** enable component-model async **and threading**, even for
+scalar-only worlds or `--stub-wasi`. In Wasmtime, set
+`config.wasm_component_model_async(true)` and
+`config.wasm_component_model_threading(true)` and drive the store with
+`run_concurrent` while awaiting results. Stackful async is not required.
+
+The four bundled runtimes are unchanged. Select the standalone file with
+`Runtime::Custom(&bytes)` in Rust or `runtime` / `runtimeBytes` in Node.js.
+
 ### Streams
 
 Streams transfer a sequence of values between components. Lifted WIT streams

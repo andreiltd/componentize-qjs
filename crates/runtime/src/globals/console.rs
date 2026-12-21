@@ -2,8 +2,81 @@
 
 use std::io::{self, Write};
 
+#[cfg(all(feature = "coop-threads", target_env = "p3"))]
+use std::{
+    cell::{Cell, RefCell},
+    collections::VecDeque,
+};
+
 use rquickjs::function::Rest;
 use rquickjs::{CatchResultExt, Coerced, Ctx, Function, Object, Result, Value};
+
+/// Per-component console queue shared by cooperative tasks.
+///
+/// A WASI write can suspend the caller and let another export enter QuickJS.
+/// Console methods enqueue formatted lines so a single writer can write them
+/// in order outside QuickJS.
+#[cfg(all(feature = "coop-threads", target_env = "p3"))]
+#[derive(Default)]
+pub(crate) struct Output {
+    /// Pending `(stderr, line)` pairs, including the trailing newline.
+    /// `true` selects stderr and `false` selects stdout.
+    lines: RefCell<VecDeque<(bool, String)>>,
+    /// Set before spawning the writer and cleared when it finishes draining.
+    /// The queue can be empty while the writer is still sending the last line.
+    writing: Cell<bool>,
+}
+
+#[cfg(all(feature = "coop-threads", target_env = "p3"))]
+impl Output {
+    /// Queue a complete line without suspending the active JavaScript task.
+    fn write(&self, stderr: bool, line: String) {
+        self.lines.borrow_mut().push_back((stderr, line));
+    }
+
+    /// Claim the queue before starting a writer, since thread creation can yield.
+    pub(crate) fn start_writer(&'static self) {
+        if self.lines.borrow().is_empty() || self.writing.replace(true) {
+            return;
+        }
+
+        crate::task::coop::spawn(None, move || self.drain());
+    }
+
+    /// Write outside QuickJS. A WASI write can suspend and let another export run,
+    /// so neither a queue borrow nor an active JS task may span the write.
+    pub(crate) fn drain(&self) {
+        loop {
+            let line = self.lines.borrow_mut().pop_front();
+            let Some((stderr, text)) = line else {
+                break;
+            };
+
+            emit(stderr, &text);
+        }
+
+        self.writing.set(false);
+    }
+}
+
+/// Zero-sized console output for runtimes that write directly to WASI.
+#[cfg(not(all(feature = "coop-threads", target_env = "p3")))]
+#[derive(Default)]
+pub(crate) struct Output;
+
+#[cfg(not(all(feature = "coop-threads", target_env = "p3")))]
+impl Output {
+    /// Write each line synchronously in the calling task.
+    fn write(&self, stderr: bool, line: String) {
+        emit(stderr, &line);
+    }
+
+    /// Direct writes need no background worker.
+    pub(crate) fn start_writer(&self) {}
+
+    /// Direct writes leave no queued diagnostics after initialization.
+    pub(crate) fn drain(&self) {}
+}
 
 /// Install console before module evaluation, without touching WASI in stubbed components.
 pub(crate) fn register<'js>(ctx: &Ctx<'js>, stub_wasi: bool) -> Result<()> {
@@ -51,7 +124,11 @@ fn write_line(args: &[Value<'_>], stderr: bool) {
     }
 
     line.push('\n');
+    crate::JsState::get().console.write(stderr, line);
+}
 
+/// Console output is best effort, including when the host closes the stream.
+fn emit(stderr: bool, line: &str) {
     if stderr {
         let _ = io::stderr().write_all(line.as_bytes());
     } else {

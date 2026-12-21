@@ -59,9 +59,9 @@ fn main() -> Result<()> {
             &manifest_dir.join("../runtime"),
             &out_dir,
             &out_dir,
+            &runtime::builtin_builds(async_support),
             RuntimeOptions {
                 release: env::var("PROFILE").is_ok_and(|profile| profile == "release"),
-                async_support,
                 auditable: env::var_os(RUNTIME_AUDITABLE_ENV).is_some(),
             },
         )?;
@@ -77,14 +77,15 @@ fn embedding_source(artifact_dir: &Path, async_support: bool) -> Result<String> 
     let mut source = String::new();
 
     for build in RUNTIME_BUILDS {
+        let Some(const_name) = build.const_name else {
+            continue;
+        };
+
         if build.async_support && !async_support {
             let fallback = build
                 .fallback_const
                 .expect("async variants have sync fallbacks");
-            source.push_str(&format!(
-                "const {}: &[u8] = {fallback};\n",
-                build.const_name
-            ));
+            source.push_str(&format!("const {const_name}: &[u8] = {fallback};\n"));
             continue;
         }
 
@@ -100,8 +101,7 @@ fn embedding_source(artifact_dir: &Path, async_support: bool) -> Result<String> 
         }
 
         source.push_str(&format!(
-            "const {}: &[u8] = include_bytes!({path:?});\n",
-            build.const_name
+            "const {const_name}: &[u8] = include_bytes!({path:?});\n"
         ));
     }
 

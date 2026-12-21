@@ -43,6 +43,12 @@ impl Interpreter for QjsInterpreter {
 
     fn export_call(_wit: Wit, func: ExportFunction, cx: &mut Self::CallCx<'_>) {
         with_ctx(|ctx| {
+            #[cfg(all(feature = "coop-threads", target_env = "p3"))]
+            {
+                ctx.task().init_sync();
+                cx.sync_export = true;
+            }
+
             let call = prepare_export(ctx, func, cx.drain_values())
                 .catch(ctx)
                 .unwrap_or_else(|err| panic!("Failed to resolve '{}': {err}", func.name()));
@@ -55,7 +61,7 @@ impl Interpreter for QjsInterpreter {
                 cx.push_value(ctx, value);
             }
         });
-        cx.release_borrows_if_lowered();
+        cx.finish_if_lowered();
         with_ctx(drain_resource_drops);
     }
 
@@ -75,14 +81,14 @@ impl Interpreter for QjsInterpreter {
                 .unwrap_or_else(|e| panic!("Failed to call async '{}': {e}", func.name()));
         });
 
-        with_ctx(|ctx| ctx.task().poll())
+        TaskState::poll()
     }
 
     fn export_async_callback(event0: u32, event1: u32, event2: u32) -> u32 {
         with_ctx(|ctx| ctx.task().restore());
         handle_event(Event::decode(event0, event1, event2));
 
-        with_ctx(|ctx| ctx.task().poll())
+        TaskState::poll()
     }
 
     fn export_finish(mut cx: Box<Self::CallCx<'_>>, _func: ExportFunction) {
