@@ -34,6 +34,9 @@ pub struct QjsCallContext {
     stack: Vec<Persistent<Value<'static>>>,
     /// A direct `future<T>` export may resolve to its payload instead of a handle.
     future_result: bool,
+    /// Only the outer sync call hands off work after lowering its last result.
+    #[cfg(all(feature = "coop-threads", target_env = "p3"))]
+    pub(crate) sync_export: bool,
     /// Tracks the current index per nested list iteration.
     iter_stack: SmallVec<[usize; 4]>,
     /// Keeps borrowed `&str` returns alive across FFI boundaries.
@@ -60,13 +63,20 @@ impl QjsCallContext {
         }
     }
 
-    /// End incoming borrows once there are no more JS result values to lower.
+    /// End incoming borrows and finish synchronous work after the last result.
     ///
     /// An aggregate pop can push fields back onto the stack. Arrays and map
     /// iterators stay there until all their elements have been lowered.
-    pub(crate) fn release_borrows_if_lowered(&mut self) {
-        if self.stack.is_empty() {
-            self.borrows.clear();
+    pub(crate) fn finish_if_lowered(&mut self) {
+        if !self.stack.is_empty() {
+            return;
+        }
+
+        self.borrows.clear();
+
+        #[cfg(all(feature = "coop-threads", target_env = "p3"))]
+        if std::mem::take(&mut self.sync_export) {
+            crate::task::coop::finish_sync();
         }
     }
 
@@ -145,7 +155,7 @@ impl QjsCallContext {
         let persistent = self.pop_persistent();
         let result = with_ctx(|ctx| lower(self, ctx, persistent.restore(ctx).unwrap()));
 
-        self.release_borrows_if_lowered();
+        self.finish_if_lowered();
         result
     }
 
@@ -157,7 +167,7 @@ impl QjsCallContext {
     /// Finish a copied list or an exhausted iterator without restoring its JS value.
     fn discard_lowered(&mut self) {
         self.pop_persistent();
-        self.release_borrows_if_lowered();
+        self.finish_if_lowered();
     }
 
     /// Create a value in the active JS context and retain it on the stack.

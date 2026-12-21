@@ -8,6 +8,78 @@ use wasmtime::component::Val;
 
 use common::{TestCase, wasi_wit_dir};
 
+/// Wizer must bind the guest's P3 import even with a non-threaded P2 runtime.
+#[test]
+fn test_wizer_resolves_wasi_p3_patch_and_defers_host_import() {
+    let component = TestCase::new()
+        .runtime(componentize_qjs::Runtime::DefaultSync)
+        .wit(
+            r#"
+            package wasi:cli@0.3.42;
+
+            interface environment {
+                get-initial-cwd: func() -> option<string>;
+            }
+
+            world guest {
+                import environment;
+                import notify: func(cwd: option<string>);
+                export run: func();
+            }
+            "#,
+        )
+        .script(
+            r#"
+            import { getInitialCwd } from "wasi:cli/environment@0.3.42";
+
+            const cwd = getInitialCwd();
+            export function run() { notify(cwd); }
+            "#,
+        )
+        .compile()
+        .unwrap();
+
+    let ty = component.component_type();
+    let engine = component.engine();
+    assert!(
+        ty.get_import(engine, "wasi:cli/environment@0.3.42")
+            .is_some()
+    );
+    assert!(ty.get_import(engine, "notify").is_some());
+}
+
+/// A compatible older P2 patch must also reach WASI during initialization.
+#[test]
+fn test_wizer_resolves_wasi_p2_patch() {
+    let mut inst = TestCase::new()
+        .wit(
+            r#"
+            package wasi:random@0.2.1;
+
+            interface insecure {
+                get-insecure-random-bytes: func(len: u64) -> list<u8>;
+            }
+
+            world guest {
+                import insecure;
+                export size: func() -> u32;
+            }
+            "#,
+        )
+        .script(
+            r#"
+            import { getInsecureRandomBytes } from "wasi:random/insecure@0.2.1";
+
+            const bytes = getInsecureRandomBytes(5n);
+            export function size() { return bytes.length; }
+            "#,
+        )
+        .build()
+        .unwrap();
+
+    assert_eq!(inst.call1("size", &[]), Val::U32(5));
+}
+
 #[test]
 fn test_wasi_random() {
     let mut inst = TestCase::new()

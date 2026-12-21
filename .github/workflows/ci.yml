@@ -70,6 +70,9 @@ jobs:
             configuration: sync-opt-size
             name: Build and test (ubuntu-latest, sync-opt-size)
             cargo-args: --no-default-features --features opt-size
+          - os: ubuntu-latest
+            configuration: coop
+            name: Build and test (ubuntu-latest, coop)
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -100,7 +103,14 @@ jobs:
         run: cargo run --locked -p xtask -- --sync-only --output target/runtime-source-check
 
       - name: Run tests
+        if: matrix.configuration != 'coop'
         run: cargo test --locked -p componentize-qjs-cli -p componentize-qjs ${{ matrix.cargo-args }}
+
+      - name: Test standalone cooperative runtime
+        if: matrix.configuration == 'coop'
+        run: |
+          cargo run --locked -p xtask -- --coop-threads
+          cargo test --locked -p componentize-qjs-cli --test coop_threads -- --ignored
 
   npm-test:
     name: NPM package tests

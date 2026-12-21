@@ -25,6 +25,9 @@ struct Args {
     /// Prepare only the two non-async runtime variants.
     #[arg(long)]
     sync_only: bool,
+    /// Prepare only the standalone WASI 0.3 runtime with cooperative threads.
+    #[arg(long, conflicts_with = "sync_only")]
+    coop_threads: bool,
     /// Retain dependency metadata using cargo-auditable.
     #[arg(long)]
     auditable: bool,
@@ -34,18 +37,31 @@ struct Args {
 fn main() -> Result<()> {
     let args = Args::parse();
     let runtime_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../crates/runtime");
+
+    let builds = if args.coop_threads {
+        RUNTIME_BUILDS
+            .into_iter()
+            .filter(|build| build.coop_threads)
+            .collect()
+    } else {
+        runtime::builtin_builds(!args.sync_only)
+    };
+
     let options = RuntimeOptions {
         release: args.release,
-        async_support: !args.sync_only,
         auditable: args.auditable || std::env::var_os(RUNTIME_AUDITABLE_ENV).is_some(),
     };
 
-    runtime::prepare(&runtime_dir, &args.output, &args.build_dir, options)?;
+    runtime::prepare(
+        &runtime_dir,
+        &args.output,
+        &args.build_dir,
+        &builds,
+        options,
+    )?;
 
-    for build in RUNTIME_BUILDS {
-        if !build.async_support || options.async_support {
-            println!("{}", args.output.join(build.filename).display());
-        }
+    for build in builds {
+        println!("{}", args.output.join(build.filename).display());
     }
 
     Ok(())

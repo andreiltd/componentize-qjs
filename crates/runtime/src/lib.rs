@@ -67,7 +67,7 @@ static JS_STATE: GlobalJsState = GlobalJsState(OnceCell::new());
 /// Global storage for the single-threaded Wasm runtime.
 struct GlobalJsState(OnceCell<JsState>);
 
-// SAFETY: WASM execution is single-threaded for now.
+// SAFETY: even with cooperative threads, only one thread executes Wasm at a time.
 unsafe impl Sync for GlobalJsState {}
 
 /// Global state for the quickjs runtime and context.
@@ -77,6 +77,8 @@ struct JsState {
     evaluated: Cell<bool>,
     /// Cached active context pointer for re-entrant `with_ctx` calls.
     ctx_ptr: Cell<Option<*const ()>>,
+    /// Shared console state that writers can access without entering QuickJS.
+    console: globals::console::Output,
 }
 
 struct ActiveContextGuard<'a> {
@@ -160,6 +162,11 @@ impl<'js> CtxExt<'js> for rquickjs::Ctx<'js> {
 }
 
 impl JsState {
+    /// Access the snapshotted state without retaining its constructor after Wizer.
+    fn get() -> &'static Self {
+        JS_STATE.0.get().expect("JS runtime not initialized")
+    }
+
     fn get_or_init() -> &'static Self {
         JS_STATE.0.get_or_init(|| {
             let runtime = Runtime::new().expect("Failed to create quikcjs runtime");
@@ -179,6 +186,7 @@ impl JsState {
                 context,
                 evaluated: Default::default(),
                 ctx_ptr: Default::default(),
+                console: Default::default(),
             }
         })
     }
@@ -198,6 +206,13 @@ impl JsState {
         }
 
         self.context.with(|ctx| {
+            #[cfg(all(feature = "coop-threads", target_env = "p3"))]
+            // SAFETY: we hold the runtime lock, and each worker has its own stack.
+            unsafe {
+                let rt = self.context.get_runtime_ptr();
+                rquickjs::qjs::JS_UpdateStackTop(rt);
+            }
+
             let _guard = ActiveContextGuard::enter(&self.ctx_ptr, &ctx);
             f(&ctx)
         })
@@ -243,14 +258,19 @@ fn init_js(
         state.context.runtime().set_gc_threshold(usize::MAX);
     }
 
-    state.with_ctx(|ctx| {
+    let result = state.with_ctx(|ctx| {
         globals::register(ctx, stub_wasi)?;
         module::evaluate_shim(ctx, shim)?;
 
         let result = module::evaluate_user(ctx, js_source, entry_path);
         resources::drain_resource_drops(ctx);
         result
-    })?;
+    });
+
+    // Wizer captures initialization diagnostics even when evaluation fails.
+    state.console.drain();
+    // Propagate the evaluation result after draining the console.
+    result?;
 
     unsafe {
         abi::__wasilibc_reset_preopens();
@@ -265,9 +285,5 @@ where
     F: FnOnce(&rquickjs::Ctx<'_>) -> R,
     R: 'static,
 {
-    JS_STATE
-        .0
-        .get()
-        .expect("JS runtime not initialized")
-        .with_ctx(f)
+    JsState::get().with_ctx(f)
 }

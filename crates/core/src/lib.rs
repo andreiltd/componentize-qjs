@@ -7,6 +7,7 @@ pub mod codegen;
 mod postprocess;
 mod resolver;
 pub mod stubwasi;
+mod wizer_wasi;
 
 use std::path::Path;
 
@@ -62,6 +63,34 @@ pub struct ComponentizeOpts<'a> {
     pub disable_gc: bool,
     /// Runtime to embed before Wizer initialization
     pub runtime: Runtime<'a>,
+}
+
+/// Componentization inputs shared by binding generation, linking, and Wizer.
+struct ResolvedOpts<'a> {
+    runtime: &'a [u8],
+    opts: &'a ComponentizeOpts<'a>,
+    abi: RuntimeAbi,
+    resolver: Option<Resolver>,
+}
+
+impl ComponentizeOpts<'_> {
+    /// Set up module resolution and infer the ABI from the runtime we will link.
+    fn resolve(&self) -> Result<ResolvedOpts<'_>> {
+        let resolver = match (self.js_path, self.module_root) {
+            (Some(path), root) => Some(Resolver::new(path, root)?),
+            (None, Some(_)) => return Err(anyhow!("module_root requires js_path")),
+            (None, None) => None,
+        };
+
+        let runtime = runtime_wasm(self.runtime);
+
+        Ok(ResolvedOpts {
+            opts: self,
+            resolver,
+            runtime,
+            abi: runtime_abi(runtime)?,
+        })
+    }
 }
 
 /// QuickJS runtime variant to embed in the generated component.
@@ -124,10 +153,10 @@ pub async fn componentize(opts: &ComponentizeOpts<'_>) -> Result<Vec<u8>> {
     let (pkg_id, _) = resolve.push_path(opts.wit_path)?;
     let world_id = resolve.select_world(&[pkg_id], opts.world_name)?;
 
-    let resolver = module_resolution(opts)?;
-    let runtime = runtime_wasm(opts.runtime);
+    let resolved = opts.resolve()?;
+
     let mut bindings = wit_dylib::DylibOpts {
-        stack_pointer: runtime_stack_pointer(runtime)?,
+        stack_pointer: resolved.abi.stack_pointer.clone(),
         ..Default::default()
     };
 
@@ -148,14 +177,14 @@ pub async fn componentize(opts: &ComponentizeOpts<'_>) -> Result<Vec<u8>> {
 
     let mut linker = wit_component::Linker::default();
     linker.encoder().validate(true);
-    linker.library("componentize_qjs_runtime.wasm", runtime, false)?;
+    linker.library("componentize_qjs_runtime.wasm", resolved.runtime, false)?;
     linker.library("wit-dylib.wasm", &wit_dylib, false)?;
 
     let pre_wizer_component = linker
         .encode()
         .context("failed to link and encode component")?;
 
-    let mut component = wizer_init(&pre_wizer_component, &shim, resolver, opts).await?;
+    let mut component = wizer_init(&pre_wizer_component, &shim, &resolved).await?;
 
     component = stub_internal_imports(&component)
         .context("failed to stub internal module-loader import")?;
@@ -167,9 +196,19 @@ pub async fn componentize(opts: &ComponentizeOpts<'_>) -> Result<Vec<u8>> {
     postprocess::cleanup(&component).context("failed to clean up snapshotted component")
 }
 
-/// Infer the stack pointer ABI from the runtime, including custom runtimes.
-/// WASIp3 uses task context instead of WASIp2's shared global.
-fn runtime_stack_pointer(wasm: &[u8]) -> Result<wit_dylib::StackPointer> {
+/// Canonical ABI requirements of the selected runtime library.
+struct RuntimeAbi {
+    stack_pointer: wit_dylib::StackPointer,
+    threading: bool,
+}
+
+/// Infer the ABI from imports so custom runtimes need no out-of-band flags.
+fn runtime_abi(wasm: &[u8]) -> Result<RuntimeAbi> {
+    let mut abi = RuntimeAbi {
+        stack_pointer: wit_dylib::StackPointer::Global,
+        threading: false,
+    };
+
     for payload in Parser::new(0).parse_all(wasm) {
         let Payload::ImportSection(imports) = payload? else {
             continue;
@@ -178,32 +217,19 @@ fn runtime_stack_pointer(wasm: &[u8]) -> Result<wit_dylib::StackPointer> {
         for import in imports.into_imports() {
             let import = import?;
 
-            if matches!(
-                (import.module, import.name),
-                (
-                    "env",
-                    "__wasm_get_stack_pointer" | "__wasm_set_stack_pointer"
-                )
-            ) {
-                return Ok(wit_dylib::StackPointer::TaskContext);
+            match (import.module, import.name) {
+                ("env", "__wasm_get_stack_pointer" | "__wasm_set_stack_pointer") => {
+                    abi.stack_pointer = wit_dylib::StackPointer::TaskContext;
+                }
+                ("$root", "[thread-new-indirect-v0]") => abi.threading = true,
+                _ => {}
             }
         }
 
         break;
     }
 
-    Ok(wit_dylib::StackPointer::Global)
-}
-
-fn module_resolution(opts: &ComponentizeOpts<'_>) -> Result<Option<Resolver>> {
-    let Some(js_path) = opts.js_path else {
-        if opts.module_root.is_some() {
-            return Err(anyhow!("module_root requires js_path"));
-        }
-        return Ok(None);
-    };
-
-    Resolver::new(js_path, opts.module_root).map(Some)
+    Ok(abi)
 }
 
 /// Return the built-in default runtime Wasm bytes.
@@ -236,12 +262,15 @@ fn runtime_wasm(runtime: Runtime<'_>) -> &[u8] {
     }
 }
 
-async fn wizer_init(
-    component: &[u8],
-    shim: &str,
-    resolver: Option<Resolver>,
-    opts: &ComponentizeOpts<'_>,
-) -> Result<Vec<u8>> {
+/// Evaluate the shim and user module, then snapshot the initialized runtime.
+async fn wizer_init(component: &[u8], shim: &str, resolved: &ResolvedOpts<'_>) -> Result<Vec<u8>> {
+    let ResolvedOpts {
+        opts,
+        resolver,
+        abi,
+        ..
+    } = resolved;
+
     let stdout = MemoryOutputPipe::new(10000);
     let stderr = MemoryOutputPipe::new(10000);
 
@@ -255,6 +284,7 @@ async fn wizer_init(
     let mut config = Config::new();
     config.wasm_component_model(true);
     config.wasm_component_model_async(true);
+    config.wasm_component_model_threading(abi.threading);
     config.wasm_component_model_map(true);
 
     let engine = Engine::new(&config)?;
@@ -273,9 +303,7 @@ async fn wizer_init(
     let mut linker = Linker::new(&engine);
     linker.allow_shadowing(true);
     linker.define_unknown_imports_as_traps(&comp)?;
-    wasmtime_wasi::p2::add_to_linker_async(&mut linker)?;
-    wasmtime_wasi::p3::add_to_linker(&mut linker)?;
-
+    wizer_wasi::add_to_linker(&mut linker, &comp)?;
     register_module_loader(&mut linker, resolver.clone())?;
 
     type InitParams<'a> = (&'a str, &'a str, Option<&'a str>, bool, bool);

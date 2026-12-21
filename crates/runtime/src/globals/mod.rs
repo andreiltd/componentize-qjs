@@ -1,5 +1,5 @@
 //! JavaScript globals provided by the runtime independently of WIT bindings.
-mod console;
+pub(crate) mod console;
 
 use rquickjs::{CatchResultExt, Ctx};
 
