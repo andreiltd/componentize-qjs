@@ -19,13 +19,10 @@ num_enum = { version = "0.7", default-features = false }
 smallvec = "1"
 indexmap = { version = "2", default-features = false }
 
-[target.'cfg(target_env = "p3")'.dependencies]
-libc = { version = "0.2.190", optional = true }
-
 [dev-dependencies]
 quickcheck = "1"
 
 [features]
 default = ["component-model-async"]
 component-model-async = []
-coop-threads = ["component-model-async", "dep:libc"]
+coop-threads = ["component-model-async"]
