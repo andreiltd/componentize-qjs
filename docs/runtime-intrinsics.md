@@ -83,10 +83,13 @@ The standalone `--coop-threads` runtime also activates a task for a synchronous
 export. `wit-dylib` lowers the result after the JS call, so the task stays active
 through result getters and stream/future adaptation. When the last result value
 has been lowered, the runtime releases incoming borrows and drains ready jobs.
-It moves any blocked operations and their waitable set to a detached cooperative
-thread before canonical post-return, where host calls are forbidden. The thread
-waits outside QuickJS and exits when no operations remain. Async exports still
-use callbacks, with suspended state in WASI libc's per-task context slot.
+If operations block, the runtime stores the task in `JsState` and passes only
+its waitable-set handle to a detached Rust thread. The thread can start before
+`spawn` returns, so the task must already be available. The worker claims it
+once, waits outside QuickJS, and exits when no operations remain. This handoff
+happens before canonical post-return, where host calls are forbidden. Async
+exports still use callbacks, with suspended state in WASI libc's per-task
+context slot.
 
 ---
 

@@ -79,6 +79,9 @@ struct JsState {
     ctx_ptr: Cell<Option<*const ()>>,
     /// Shared console state that writers can access without entering QuickJS.
     console: globals::console::Output,
+    /// Tasks waiting for their worker to claim them by waitable-set handle.
+    #[cfg(all(feature = "coop-threads", target_env = "p3"))]
+    worker_tasks: RefCell<DetHashMap<u32, task::TaskInner>>,
 }
 
 struct ActiveContextGuard<'a> {
@@ -187,6 +190,8 @@ impl JsState {
                 evaluated: Default::default(),
                 ctx_ptr: Default::default(),
                 console: Default::default(),
+                #[cfg(all(feature = "coop-threads", target_env = "p3"))]
+                worker_tasks: Default::default(),
             }
         })
     }

@@ -1,12 +1,12 @@
-//! WASI SDK cooperative pthreads for pending sync work and console output.
+//! WASIp3 cooperative workers for pending sync work and console output.
 
 use std::ffi::c_void;
-use std::mem::MaybeUninit;
 use std::ptr;
+use std::thread;
 
 use super::{TaskInner, TaskState, handle_event};
 use crate::abi::{Event, waitable_set_wait};
-use crate::{CtxExt, with_ctx};
+use crate::{CtxExt, JsState, with_ctx};
 
 unsafe extern "C" {
     fn __wasilibc_task_context_get() -> *mut c_void;
@@ -47,50 +47,38 @@ impl TaskState {
 /// Drain jobs queued by the call and result lowering. Hand blocked operations
 /// to a worker before post-return, where host calls are forbidden.
 pub(crate) fn finish_sync() {
-    if let Some(task) = TaskState::run_until_blocked() {
-        // Leave room for native frames in addition to QuickJS's 1 MiB stack limit.
-        spawn(Some(2 << 20), move || run(task));
-    }
+    let Some(task) = TaskState::run_until_blocked() else {
+        return;
+    };
+
+    // Only the handle is Send. Release the map borrow before spawn can switch threads.
+    let set = task.waitable_set.expect("worker has no waitable set");
+    let previous = JsState::get().worker_tasks.borrow_mut().insert(set, task);
+    assert!(previous.is_none(), "waitable set already has a worker");
+
+    // Leave room for native frames in addition to QuickJS's 1 MiB stack limit.
+    spawn(2 << 20, move || run(set));
 }
 
-/// Start a detached worker outside QuickJS. `pthread_create` can switch threads
-/// before returning, but these workers never run in parallel.
-pub(crate) fn spawn<F: FnOnce() + 'static>(stack_size: Option<usize>, work: F) {
-    /// Take ownership of the closure once on the new thread's stack.
-    extern "C" fn start<F: FnOnce()>(arg: *mut c_void) -> *mut c_void {
-        // SAFETY: `spawn` passes a boxed closure of this exact type.
-        let work = unsafe { *Box::from_raw(arg.cast::<F>()) };
-        work();
-        ptr::null_mut()
-    }
+/// Start a cooperative worker outside QuickJS and detach it without waiting.
+pub(crate) fn spawn(stack_size: usize, work: impl FnOnce() + Send + 'static) {
+    let worker = thread::Builder::new()
+        .stack_size(stack_size)
+        .spawn(work)
+        .expect("failed to create a cooperative worker");
 
-    let mut attr = MaybeUninit::uninit();
-    let mut thread = MaybeUninit::uninit();
-
-    // SAFETY: these are cooperative threads in one unshared Wasm instance,
-    // not parallel OS threads. The worker takes sole ownership of the closure.
-    unsafe {
-        assert_eq!(libc::pthread_attr_init(attr.as_mut_ptr()), 0);
-        let mut attr = attr.assume_init();
-
-        if let Some(size) = stack_size {
-            assert_eq!(libc::pthread_attr_setstacksize(&mut attr, size), 0);
-        }
-
-        let detached = libc::PTHREAD_CREATE_DETACHED;
-        assert_eq!(libc::pthread_attr_setdetachstate(&mut attr, detached), 0);
-
-        let arg = Box::into_raw(Box::new(work)).cast();
-        let status = libc::pthread_create(thread.as_mut_ptr(), &attr, start::<F>, arg);
-        libc::pthread_attr_destroy(&mut attr);
-        assert_eq!(status, 0, "failed to create a cooperative worker");
-    }
+    drop(worker);
 }
 
-/// Wait outside QuickJS and dispatch each event with its owning task active.
-fn run(mut task: TaskInner) {
+/// Claim the task once, then wait outside QuickJS between events.
+fn run(set: u32) {
+    let mut task = JsState::get()
+        .worker_tasks
+        .borrow_mut()
+        .remove(&set)
+        .expect("missing cooperative worker task");
+
     loop {
-        let set = task.waitable_set.expect("worker has no waitable set");
         let mut payload = [0; 2];
         // SAFETY: the task owns this set and the ABI writes two u32s on this stack.
         let code = unsafe { waitable_set_wait(set, payload.as_mut_ptr()) };

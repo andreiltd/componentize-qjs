@@ -35,12 +35,13 @@ impl Output {
     }
 
     /// Claim the queue before starting a writer, since thread creation can yield.
-    pub(crate) fn start_writer(&'static self) {
+    pub(crate) fn start_writer(&self) {
         if self.lines.borrow().is_empty() || self.writing.replace(true) {
             return;
         }
 
-        crate::task::coop::spawn(None, move || self.drain());
+        // Keep the WASI SDK's 128 KiB stack rather than Rust's 2 MiB default.
+        crate::task::coop::spawn(128 << 10, || crate::JsState::get().console.drain());
     }
 
     /// Write outside QuickJS. A WASI write can suspend and let another export run,
