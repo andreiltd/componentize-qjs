@@ -8,6 +8,9 @@
     "schedule:weekly"
   ],
   "dependencyDashboard": true,
+  "npm": {
+    "lockFileMaintenance": { "enabled": true }
+  },
   "packageRules": [
     {
       "groupName": "github ci dependencies",
