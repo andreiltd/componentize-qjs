@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
 use common::{AsyncComponentInstance, TestCase, WasiCtxState, wasi_linker};
+use tokio::sync::oneshot;
 use wasmtime::component::{
     Component, Destination, FutureConsumer, FutureReader, Lift, ResourceTable, Source,
     StreamConsumer, StreamProducer, StreamReader, StreamResult, Val, VecBuffer,
@@ -3464,4 +3465,688 @@ async fn test_import_cancellation_ignores_prototype_setters() {
     .unwrap()
     .unwrap();
     assert_eq!(result, Val::Bool(true));
+}
+
+/// `consume` gets a stream that never produces a value, and the synchronous `stop` ends it.
+const SYNC_EXPORT_WIT: &str = concat!(
+    include_str!("../examples/wasi-stdio/deps/wasi-clocks-0.3.0/package.wit"),
+    r#"
+    world sync-export {
+        import monotonic-clock;
+        export consume: async func(input: stream<u32>) -> string;
+        export stop: func() -> string;
+    }
+    "#,
+);
+
+/// A stream that stays open without producing a value. The sender is dropped with the guest's end.
+struct StalledProducer {
+    _open: oneshot::Sender<()>,
+    /// Keeps a cancelled read waiting until `stop` has returned.
+    stopped: oneshot::Receiver<()>,
+}
+
+impl StreamProducer<WasiCtxState> for StalledProducer {
+    type Item = u32;
+    type Buffer = VecBuffer<u32>;
+
+    fn poll_produce<'a>(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        _store: StoreContextMut<'a, WasiCtxState>,
+        _destination: Destination<'a, Self::Item, Self::Buffer>,
+        finish: bool,
+    ) -> Poll<wasmtime::Result<StreamResult>> {
+        if finish && Pin::new(&mut self.stopped).poll(cx).is_ready() {
+            Poll::Ready(Ok(StreamResult::Cancelled))
+        } else {
+            Poll::Pending
+        }
+    }
+}
+
+/// Call `consume`, then `stop`, and return both results. The guest must also have dropped its
+/// stream and left no task running.
+async fn consume_then_stop(script: &str) -> (String, String) {
+    let mut instance = TestCase::new()
+        .wit(SYNC_EXPORT_WIT)
+        .script(script)
+        .build_async()
+        .await
+        .unwrap();
+
+    let (instance, store) = instance.parts();
+    let consume = instance
+        .get_typed_func::<(StreamReader<u32>,), (String,)>(&mut *store, "consume")
+        .unwrap();
+    let stop = instance
+        .get_typed_func::<(), (String,)>(&mut *store, "stop")
+        .unwrap();
+
+    let (open, closed) = oneshot::channel();
+    let (finish, stopped) = oneshot::channel();
+    let input = StreamReader::new(
+        &mut *store,
+        StalledProducer {
+            _open: open,
+            stopped,
+        },
+    )
+    .unwrap();
+    let pending = consume
+        .start_call_concurrent(&mut *store, (input,))
+        .unwrap();
+
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        store.run_concurrent(async |accessor| {
+            let (stopped,) = stop.call_concurrent(accessor, ()).await.unwrap();
+            drop(finish);
+
+            let (consumed,) = consume
+                .finish_call_concurrent(accessor, pending)
+                .await
+                .unwrap();
+
+            closed.await.expect_err("only the guest closes the stream");
+            std::future::poll_fn(|cx| accessor.poll_no_interesting_tasks(cx)).await;
+
+            (consumed, stopped)
+        }),
+    )
+    .await
+    .expect("the synchronous export must end the pending one")
+    .unwrap()
+}
+
+/// The resumed export can await further imports before it returns.
+#[tokio::test]
+async fn test_sync_export_resumes_a_pending_export() {
+    let results = consume_then_stop(
+        r#"
+        import { waitFor } from "wasi:clocks/monotonic-clock@0.3.0";
+
+        let deliver;
+        export async function consume(input) {
+            input.drop();
+            const message = await new Promise(resolve => { deliver = resolve; });
+            await waitFor(1_000_000n);
+            await waitFor(1_000_000n);
+            return message;
+        }
+        export function stop() {
+            deliver("delivered");
+            return "stopped";
+        }
+        "#,
+    )
+    .await;
+
+    assert_eq!(results, ("delivered".to_owned(), "stopped".to_owned()));
+}
+
+/// Promise callbacks run before the next call, but too late to change the result.
+#[tokio::test]
+async fn test_sync_export_lowers_its_result_before_running_jobs() {
+    let mut instance = TestCase::new()
+        .wit(
+            r#"package test:job-order;
+            world test {
+                record report { items: list<string>, count: u32 }
+                export create: func() -> report;
+                export steps: func() -> list<string>;
+            }"#,
+        )
+        .script(
+            r#"
+            const log = [];
+            export function create() {
+                const items = ["original"];
+                Promise.resolve().then(() => {
+                    items[0] = "changed";
+                    log.push("job");
+                });
+                return { items, get count() { log.push("lowered"); return 1; } };
+            }
+            export function steps() { return log; }
+            "#,
+        )
+        .build_async()
+        .await
+        .unwrap();
+
+    let report = instance.call1_async("create", &[]).await.unwrap();
+    let steps = instance.call1_async("steps", &[]).await.unwrap();
+
+    assert_eq!(
+        report,
+        Val::Record(vec![
+            (
+                "items".into(),
+                Val::List(vec![Val::String("original".into())])
+            ),
+            ("count".into(), Val::U32(1)),
+        ])
+    );
+    assert_eq!(
+        steps,
+        Val::List(vec![
+            Val::String("lowered".into()),
+            Val::String("job".into())
+        ])
+    );
+}
+
+#[tokio::test]
+async fn test_sync_export_runs_jobs_after_throwing_an_error() {
+    let mut instance = TestCase::new()
+        .wit(
+            r#"package test:job-after-error;
+            world test {
+                export fail: func() -> result<_, string>;
+                export jobs: func() -> u32;
+            }"#,
+        )
+        .script(
+            r#"
+            let count = 0;
+            export function fail() {
+                Promise.resolve().then(() => { count++; });
+                throw "expected failure";
+            }
+            export function jobs() { return count; }
+            "#,
+        )
+        .build_async()
+        .await
+        .unwrap();
+
+    assert_eq!(
+        instance.call1_async("fail", &[]).await.unwrap(),
+        Val::Result(Err(Some(Box::new(Val::String("expected failure".into())))))
+    );
+    assert_eq!(
+        instance.call1_async("jobs", &[]).await.unwrap(),
+        Val::U32(1)
+    );
+}
+
+/// Imports started by a promise callback while no async export is pending belong to the next one.
+#[tokio::test]
+async fn test_sync_export_job_continues_in_the_next_export() {
+    let mut instance = TestCase::new()
+        .wit(concat!(
+            include_str!("../examples/wasi-stdio/deps/wasi-clocks-0.3.0/package.wit"),
+            r#"
+            world background-job {
+                import monotonic-clock;
+                export start: func();
+                export stop: func();
+                export finish: async func() -> string;
+            }
+            "#,
+        ))
+        .script(
+            r#"
+            import { waitFor } from "wasi:clocks/monotonic-clock@0.3.0";
+
+            let endless, outcomes;
+            export function start() {
+                outcomes = Promise.resolve().then(() => {
+                    endless = waitFor(60_000_000_000n);
+                    return Promise.all([
+                        waitFor(1_000_000n).then(() => "finished"),
+                        endless.catch(error => error.message),
+                    ]);
+                });
+            }
+            export function stop() { endless.cancel(); }
+            export async function finish() { return (await outcomes).join(", "); }
+            "#,
+        )
+        .build_async()
+        .await
+        .unwrap();
+
+    let (instance, store) = instance.parts();
+    let start = instance
+        .get_typed_func::<(), ()>(&mut *store, "start")
+        .unwrap();
+    let stop = instance
+        .get_typed_func::<(), ()>(&mut *store, "stop")
+        .unwrap();
+    let finish = instance
+        .get_typed_func::<(), (String,)>(&mut *store, "finish")
+        .unwrap();
+
+    let (outcomes,) = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        store.run_concurrent(async |accessor| {
+            start.call_concurrent(accessor, ()).await?;
+            stop.call_concurrent(accessor, ()).await?;
+            finish.call_concurrent(accessor, ()).await
+        }),
+    )
+    .await
+    .expect("the async export must complete both imports")
+    .unwrap()
+    .unwrap();
+
+    assert_eq!(outcomes, "finished, async import cancelled");
+}
+
+/// A cancellation can block its export. A call made in the meantime leaves its jobs to that export.
+#[tokio::test]
+async fn test_sync_export_runs_while_a_cancellation_blocks() {
+    let results = consume_then_stop(
+        r#"
+        const steps = [];
+        export async function consume(input) {
+            const read = input.read(1);
+            input.cancelRead();
+            steps.push("cancelled");
+            await read;
+            input.drop();
+            return steps.join(", ");
+        }
+        export function stop() {
+            steps.push("called");
+            Promise.resolve().then(() => steps.push("job"));
+            return "stopped";
+        }
+        "#,
+    )
+    .await;
+
+    assert_eq!(
+        results,
+        ("called, cancelled, job".to_owned(), "stopped".to_owned())
+    );
+}
+
+/// A synchronous export cannot wait for the host, so it leaves its request to the waiting export.
+#[tokio::test]
+async fn test_sync_export_cancels_an_import_while_another_cancellation_blocks() {
+    let results = consume_then_stop(
+        r#"
+        import { waitFor } from "wasi:clocks/monotonic-clock@0.3.0";
+
+        let endless;
+        export async function consume(input) {
+            endless = waitFor(60_000_000_000n);
+            const outcome = endless.catch(error => error.message);
+            const read = input.read(1);
+            input.cancelRead();
+            await read;
+            input.drop();
+            return await outcome;
+        }
+        export function stop() {
+            endless.cancel();
+            return "stopped";
+        }
+        "#,
+    )
+    .await;
+
+    assert_eq!(
+        results,
+        ("async import cancelled".to_owned(), "stopped".to_owned())
+    );
+}
+
+/// The read cannot be cancelled twice, but the stream can already be closed.
+#[tokio::test]
+async fn test_sync_export_closes_a_stream_while_its_cancellation_blocks() {
+    let results = consume_then_stop(
+        r#"
+        let stream;
+        export async function consume(input) {
+            stream = input;
+            const read = input.read(1);
+            input.cancelRead();
+            return `${(await read).length} items`;
+        }
+        export function stop() {
+            let error;
+            try { stream.cancelRead(); } catch (reason) { error = reason; }
+            stream.return();
+            return error.name;
+        }
+        "#,
+    )
+    .await;
+
+    assert_eq!(results, ("0 items".to_owned(), "TypeError".to_owned()));
+}
+
+#[tokio::test]
+async fn test_sync_export_cancels_an_import_of_a_pending_export() {
+    let results = consume_then_stop(
+        r#"
+        import { waitFor } from "wasi:clocks/monotonic-clock@0.3.0";
+
+        let endless;
+        export async function consume(input) {
+            input.drop();
+            endless = waitFor(60_000_000_000n);
+            return await endless.then(() => "finished", error => error.message);
+        }
+        export function stop() {
+            endless.cancel();
+            endless.cancel();
+            return "stopped";
+        }
+        "#,
+    )
+    .await;
+
+    assert_eq!(
+        results,
+        ("async import cancelled".to_owned(), "stopped".to_owned())
+    );
+}
+
+/// The synchronous export cannot wait for the host, so the read settles in the export that owns it.
+#[tokio::test]
+async fn test_sync_export_cancels_a_read_of_a_pending_export() {
+    let results = consume_then_stop(
+        r#"
+        let stream;
+        export async function consume(input) {
+            stream = input;
+            const items = await input.read(1);
+            input.drop();
+            return `${items.length} items`;
+        }
+        export function stop() { return `${stream.cancelRead()}`; }
+        "#,
+    )
+    .await;
+
+    assert_eq!(results, ("0 items".to_owned(), "undefined".to_owned()));
+}
+
+/// An export that has returned keeps running for its last read and exits once that is cancelled.
+#[tokio::test]
+async fn test_sync_export_cancels_a_read_of_a_returned_export() {
+    let results = consume_then_stop(
+        r#"
+        let stream;
+        export async function consume(input) {
+            stream = input;
+            input.read(1).then(() => input.drop());
+            return "returned";
+        }
+        export function stop() { return `${stream.cancelRead()}`; }
+        "#,
+    )
+    .await;
+
+    assert_eq!(results, ("returned".to_owned(), "undefined".to_owned()));
+}
+
+#[tokio::test]
+async fn test_stream_is_dropped_right_after_cancelling_its_read() {
+    let results = consume_then_stop(
+        r#"
+        let resume;
+        export async function consume(input) {
+            const read = input.read(1);
+            await new Promise(resolve => { resume = resolve; });
+            input.cancelRead();
+            input.drop();
+            return `${(await read).length} items`;
+        }
+        export function stop() {
+            resume();
+            return "stopped";
+        }
+        "#,
+    )
+    .await;
+
+    assert_eq!(results, ("0 items".to_owned(), "stopped".to_owned()));
+}
+
+#[tokio::test]
+async fn test_stream_is_dropped_right_after_cancelling_its_write() {
+    let results = consume_then_stop(
+        r#"
+        let resume;
+        export async function consume(input) {
+            input.drop();
+            const { readable, writable } = wit.Stream();
+            const write = writable.write([1, 2, 3]);
+            await new Promise(resolve => { resume = resolve; });
+            writable.cancelWrite();
+            writable.drop();
+            const written = await write;
+            const items = await readable.read(3);
+            readable.drop();
+            return `${written} written, ${items.length} read`;
+        }
+        export function stop() {
+            resume();
+            return "stopped";
+        }
+        "#,
+    )
+    .await;
+
+    assert_eq!(
+        results,
+        ("0 written, 0 read".to_owned(), "stopped".to_owned())
+    );
+}
+
+/// Returning from the iterator cancels its pending `next()` and closes the stream.
+#[tokio::test]
+async fn test_stream_iterator_returns_while_next_is_pending() {
+    let results = consume_then_stop(
+        r#"
+        let resume;
+        export async function consume(input) {
+            const next = input.next();
+            await new Promise(resolve => { resume = resolve; });
+            const returned = await input.return();
+            return `${returned.done} ${(await next).done}`;
+        }
+        export function stop() {
+            resume();
+            return "stopped";
+        }
+        "#,
+    )
+    .await;
+
+    assert_eq!(results, ("true true".to_owned(), "stopped".to_owned()));
+}
+
+#[tokio::test]
+async fn test_stream_iterator_returns_after_cancelling_next() {
+    let results = consume_then_stop(
+        r#"
+        let resume;
+        export async function consume(input) {
+            const next = input.next();
+            await new Promise(resolve => { resume = resolve; });
+            input.cancelRead();
+            const returned = await input.return();
+            const { done, value } = await next;
+            return `${returned.done}, ${done} ${value}`;
+        }
+        export function stop() {
+            resume();
+            return "stopped";
+        }
+        "#,
+    )
+    .await;
+
+    assert_eq!(
+        results,
+        ("true, true undefined".to_owned(), "stopped".to_owned())
+    );
+}
+
+/// The writer has been told that its value was read, so `next()` must deliver it.
+#[tokio::test]
+async fn test_stream_iterator_delivers_a_value_written_while_it_returns() {
+    let results = consume_then_stop(
+        r#"
+        let resume;
+        export async function consume(input) {
+            input.drop();
+            const { readable, writable } = wit.Stream();
+            const next = readable.next();
+            await new Promise(resolve => { resume = resolve; });
+            const returned = readable.return();
+            const written = await writable.write([7]);
+            writable.drop();
+            const { done, value } = await next;
+            return `${written} written, ${done} ${value}, ${(await returned).done}`;
+        }
+        export function stop() {
+            resume();
+            return "stopped";
+        }
+        "#,
+    )
+    .await;
+
+    assert_eq!(
+        results,
+        ("1 written, false 7, true".to_owned(), "stopped".to_owned())
+    );
+}
+
+/// Call `consume` with a future that never resolves, then `stop`. The guest must also have dropped
+/// the future and left no task running.
+async fn consume_future_then_stop(script: &str) -> String {
+    let mut instance = TestCase::new()
+        .wit(
+            r#"package test:cancelled-futures;
+            world test {
+                export consume: async func(unresolved: future<u32>) -> string;
+                export stop: func();
+            }"#,
+        )
+        .script(script)
+        .build_async()
+        .await
+        .unwrap();
+
+    let (instance, store) = instance.parts();
+    let consume = instance
+        .get_typed_func::<(FutureReader<u32>,), (String,)>(&mut *store, "consume")
+        .unwrap();
+    let stop = instance
+        .get_typed_func::<(), ()>(&mut *store, "stop")
+        .unwrap();
+
+    let (open, closed) = oneshot::channel::<()>();
+    let unresolved = FutureReader::new(&mut *store, async move {
+        let _open = open;
+        std::future::pending::<wasmtime::Result<u32>>().await
+    })
+    .unwrap();
+    let pending = consume
+        .start_call_concurrent(&mut *store, (unresolved,))
+        .unwrap();
+
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        store.run_concurrent(async |accessor| {
+            stop.call_concurrent(accessor, ()).await.unwrap();
+
+            let (consumed,) = consume
+                .finish_call_concurrent(accessor, pending)
+                .await
+                .unwrap();
+
+            closed.await.expect_err("only the guest closes the future");
+            std::future::poll_fn(|cx| accessor.poll_no_interesting_tasks(cx)).await;
+
+            consumed
+        }),
+    )
+    .await
+    .expect("the synchronous export must end the pending one")
+    .unwrap()
+}
+
+#[tokio::test]
+async fn test_future_is_dropped_right_after_cancelling_its_read() {
+    let result = consume_future_then_stop(
+        r#"
+        let resume;
+        export async function consume(unresolved) {
+            const read = unresolved.read().catch(reason => reason);
+            await new Promise(resolve => { resume = resolve; });
+            unresolved.cancelRead();
+            unresolved.drop();
+            return await read;
+        }
+        export function stop() { resume(); }
+        "#,
+    )
+    .await;
+
+    assert_eq!(result, "future read cancelled");
+}
+
+/// The future still needs a value after a cancelled write, so its writer cannot be dropped yet.
+#[tokio::test]
+async fn test_future_write_is_repeated_after_cancelling_it() {
+    let result = consume_future_then_stop(
+        r#"
+        let resume;
+        export async function consume(unresolved) {
+            unresolved.drop();
+            const { readable, writable } = wit.Future();
+            const cancelled = writable.write(1);
+            await new Promise(resolve => { resume = resolve; });
+            writable.cancelWrite();
+
+            let error;
+            try { writable.drop(); } catch (reason) { error = reason; }
+
+            const results = [error.name, await cancelled];
+            const write = writable.write(2);
+            results.push(await readable.read(), await write);
+            readable.drop();
+            writable.drop();
+            return results.join(", ");
+        }
+        export function stop() { resume(); }
+        "#,
+    )
+    .await;
+
+    assert_eq!(result, "TypeError, false, 2, true");
+}
+
+#[tokio::test]
+async fn test_future_value_is_read_while_its_write_is_cancelled() {
+    let result = consume_future_then_stop(
+        r#"
+        let resume;
+        export async function consume(unresolved) {
+            unresolved.drop();
+            const { readable, writable } = wit.Future();
+            const write = writable.write(1);
+            await new Promise(resolve => { resume = resolve; });
+            writable.cancelWrite();
+            const results = [await readable.read(), await write];
+            readable.drop();
+            writable.drop();
+            return results.join(", ");
+        }
+        export function stop() { resume(); }
+        "#,
+    )
+    .await;
+
+    assert_eq!(result, "1, true");
 }

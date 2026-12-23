@@ -318,6 +318,70 @@ async fn sync_result_jobs_wake_independent_async_callbacks() {
     .unwrap();
 }
 
+/// The worker owns the read, so it also asks the host to cancel it.
+#[tokio::test]
+#[ignore = "requires the standalone --coop-threads runtime"]
+async fn sync_export_cancels_read_of_worker() {
+    let wasm = cooperative()
+        .wit(
+            r#"package test:worker-cancellation;
+            world cancellation {
+                export open: func(data: stream<u8>) -> future<string>;
+                export stop: func();
+            }"#,
+        )
+        .script(
+            r#"
+            let input;
+            export function open(data) {
+                input = data;
+                const { readable, writable } = wit.Future();
+                (async () => {
+                    const { length } = await input.read(1);
+                    input.drop();
+                    await writable.write(`${length} bytes`);
+                    writable.drop();
+                })();
+                return readable;
+            }
+            export function stop() { input.cancelRead(); }
+            "#,
+        )
+        .componentize()
+        .await
+        .unwrap();
+
+    let mut guest = instantiate(&wasm).await;
+    let (instance, store) = guest.parts();
+    let open = instance
+        .get_typed_func::<(StreamReader<u8>,), (FutureReader<String>,)>(&mut *store, "open")
+        .unwrap();
+    let stop = instance
+        .get_typed_func::<(), ()>(&mut *store, "stop")
+        .unwrap();
+    let (send, receive) = mpsc::unbounded_channel();
+    let data = StreamReader::new(&mut *store, DelayedBytes(receive)).unwrap();
+
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        store.run_concurrent(async move |cx| {
+            let (result,) = open.call_concurrent(cx, (data,)).await.unwrap();
+            stop.call_concurrent(cx, ()).await.unwrap();
+
+            let (tx, rx) = oneshot::channel();
+            cx.with(|access| result.pipe(access, Completion(Some(tx))))
+                .unwrap();
+            assert_eq!(rx.await.unwrap(), "0 bytes");
+
+            // The guest has dropped the stream as well.
+            send.closed().await;
+        }),
+    )
+    .await
+    .expect("the worker must cancel its read")
+    .unwrap();
+}
+
 /// A worker must keep processing stream events while its output is blocked.
 #[tokio::test]
 #[ignore = "requires the standalone --coop-threads runtime"]

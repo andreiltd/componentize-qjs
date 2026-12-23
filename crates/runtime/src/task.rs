@@ -5,6 +5,7 @@
 pub(crate) mod coop;
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::rc::{Rc, Weak};
 use wit_dylib_ffi::ExportFunction;
 
@@ -73,9 +74,16 @@ pub(crate) enum Pending {
     },
 }
 
+/// Canonical built-in that cancels a subtask, read, or write.
+type CancelBuiltin = unsafe extern "C" fn(handle: u32) -> u32;
+
+/// Settles an operation from the final status its event or cancellation reports.
+type StatusHandler = fn(handle: u32, status: u32);
+
 struct PendingEntry {
     op: Pending,
     cancel: bool,
+    deferred: Option<(CancelBuiltin, StatusHandler)>,
 }
 
 enum CancelRequest {
@@ -132,6 +140,7 @@ impl CancelRequest {
 pub(crate) struct ExportCompletion {
     result: Option<(ExportFunction, Persistent<Value<'static>>, bool)>,
     wakeup: Option<u32>,
+    woken: bool,
     settled: bool,
 }
 
@@ -147,11 +156,22 @@ impl ExportCompletion {
         }
         self.settled = true;
         self.result = Some((func, value, rejected));
-        if let Some(writer) = self.wakeup {
-            // The owner keeps one unit read pending until completion/cancellation.
-            let code = unsafe { async_lower_stream_write_unit(writer, std::ptr::null(), 1) };
-            assert_eq!(code, 1 << 4, "export wakeup must complete immediately");
+        self.wake();
+    }
+
+    /// Resume the owner if it is suspended and nothing has woken it yet.
+    fn wake(&mut self) {
+        let Some(writer) = self.wakeup else {
+            return;
+        };
+
+        if std::mem::replace(&mut self.woken, true) {
+            return;
         }
+
+        // The owner keeps one unit read pending until completion/cancellation.
+        let code = unsafe { async_lower_stream_write_unit(writer, std::ptr::null(), 1) };
+        assert_eq!(code, 1 << 4, "export wakeup must complete immediately");
     }
 }
 
@@ -161,11 +181,16 @@ impl ExportCompletion {
 pub(crate) struct TaskInner {
     completion: Rc<RefCell<ExportCompletion>>,
     pending: DetHashMap<u32, PendingEntry>,
+    /// Handles in `pending` whose cancellation was deferred, oldest first. An operation
+    /// can settle before its turn, and its handle can then be reused.
+    deferred: VecDeque<u32>,
     waitable_set: Option<u32>,
     wakeup: Option<u32>,
     export_call: Option<Box<QjsCallContext>>,
     cancel: bool,
     returned: bool,
+    /// Its own callback or worker is running JavaScript, which may wait for the host.
+    can_block: bool,
 }
 
 impl TaskInner {
@@ -196,12 +221,12 @@ impl TaskInner {
         let Some(reader) = self.wakeup.take() else {
             return;
         };
-        let writer = self
-            .completion
-            .borrow_mut()
-            .wakeup
-            .take()
-            .expect("missing wakeup writer");
+        let writer = {
+            let mut completion = self.completion.borrow_mut();
+            completion.woken = false;
+            completion.wakeup.take().expect("missing wakeup writer")
+        };
+
         unsafe {
             waitable_join(reader, 0);
             if cancel_read {
@@ -227,6 +252,7 @@ impl TaskInner {
             PendingEntry {
                 op: pending,
                 cancel: false,
+                deferred: None,
             },
         );
     }
@@ -240,14 +266,55 @@ impl TaskInner {
             .op
     }
 
-    /// Temporarily remove a handle while issuing a cancellation request.
-    fn unjoin(&mut self, handle: u32) {
+    /// Mark an operation as cancelled. Unless this task can wait for the host now,
+    /// it wakes up to make the request itself.
+    ///
+    /// Returns whether the request was left to a later run of this task.
+    fn begin_cancel(
+        &mut self,
+        handle: u32,
+        builtin: CancelBuiltin,
+        handler: StatusHandler,
+    ) -> bool {
         let pending = self
             .pending
             .get_mut(&handle)
             .expect("no pending entry for handle");
+
         assert!(!pending.cancel, "operation cancellation already requested");
         pending.cancel = true;
+
+        if self.can_block {
+            return false;
+        }
+
+        pending.deferred = Some((builtin, handler));
+        self.deferred.push_back(handle);
+        self.arm_wakeup();
+        self.completion.borrow_mut().wake();
+        true
+    }
+
+    /// Take one cancellation that this task still has to request, once it can wait.
+    fn take_deferred_cancel(&mut self) -> Option<(u32, CancelBuiltin, StatusHandler)> {
+        if !self.can_block {
+            return None;
+        }
+
+        while let Some(handle) = self.deferred.pop_front() {
+            let entry = self.pending.get_mut(&handle);
+
+            if let Some((builtin, handler)) = entry.and_then(|entry| entry.deferred.take()) {
+                return Some((handle, builtin, handler));
+            }
+        }
+
+        None
+    }
+
+    /// Temporarily remove a handle while issuing a cancellation request.
+    fn unjoin(&mut self, handle: u32) {
+        assert!(self.pending.contains_key(&handle));
         unsafe { waitable_join(handle, 0) };
     }
 
@@ -260,43 +327,74 @@ impl TaskInner {
 
 #[cfg(not(all(feature = "coop-threads", target_env = "p3")))]
 mod suspended {
-    use super::TaskInner;
     use std::cell::Cell;
+
+    use super::run_jobs;
+    use crate::{CtxExt, JsState};
 
     thread_local! {
         // Rust's self-contained WASIp3 libc switches TLS on callback entry.
-        static TASK: Cell<Option<TaskInner>> = const { Cell::new(None) };
+        static SET: Cell<Option<u32>> = const { Cell::new(None) };
     }
 
-    /// Leave the pending operations with the implicit thread.
-    pub(crate) fn save(task: TaskInner) {
-        TASK.set(Some(task));
+    /// Leave the task's waitable set with the implicit thread.
+    pub(crate) fn save(set: u32) {
+        SET.set(Some(set));
     }
 
-    /// Recover the task belonging to the current callback.
-    pub(crate) fn take() -> TaskInner {
-        TASK.take().expect("missing suspended task state")
+    /// Recover the waitable set of the task that the current callback resumes.
+    pub(crate) fn take() -> u32 {
+        SET.take().expect("missing suspended task state")
+    }
+
+    /// Run the jobs queued by a synchronous export before it returns.
+    ///
+    /// They can continue a suspended async export, whose task therefore keeps the
+    /// operations they start.
+    pub(crate) fn finish_sync() {
+        let state = JsState::get();
+
+        // JavaScript further up the stack runs the queue once it is done.
+        if state.ctx_ptr.get().is_some() {
+            return;
+        }
+
+        state.with_ctx(|ctx| {
+            if cfg!(feature = "component-model-async") {
+                ctx.task().lend(|| run_jobs(ctx));
+            } else {
+                run_jobs(ctx);
+            }
+        });
     }
 }
 
 #[cfg(all(feature = "coop-threads", target_env = "p3"))]
 use coop as suspended;
 
-/// State of the export currently running in QuickJS.
-#[derive(JsLifetime)]
-pub(crate) struct TaskState(RefCell<Option<TaskInner>>);
+pub(crate) use suspended::finish_sync;
+
+/// Tasks of all async exports. Only one of them is active in QuickJS at a time.
+#[derive(Default, JsLifetime)]
+pub(crate) struct TaskState {
+    active: RefCell<Option<TaskInner>>,
+    /// Tasks waiting for an event, by waitable-set handle.
+    suspended: RefCell<DetHashMap<u32, TaskInner>>,
+    /// Task of the next async export, which already keeps the operations that
+    /// jobs start while no export is suspended.
+    next: RefCell<TaskInner>,
+}
 
 impl TaskState {
-    pub(crate) const fn new() -> Self {
-        Self(RefCell::new(None))
-    }
-
     pub(crate) fn is_active(&self) -> bool {
-        self.0.borrow().as_ref().is_some_and(|inner| !inner.cancel)
+        self.active
+            .borrow()
+            .as_ref()
+            .is_some_and(|inner| !inner.cancel)
     }
 
     pub(crate) fn ensure_active(&self, ctx: &Ctx<'_>) -> rquickjs::Result<()> {
-        let inner = self.0.borrow();
+        let inner = self.active.borrow();
         match inner.as_ref() {
             Some(inner) if !inner.cancel => Ok(()),
             Some(_) => Err(rquickjs::Exception::throw_message(
@@ -315,23 +413,67 @@ impl TaskState {
     }
 
     fn with<R>(&self, f: impl FnOnce(&mut TaskInner) -> R) -> R {
-        let mut guard = self.0.borrow_mut();
+        let mut guard = self.active.borrow_mut();
         f(guard.as_mut().expect("no active task state"))
     }
 
-    /// Initialize a fresh task state for a new async export call.
+    /// Access the task that owns a pending operation, even if it is suspended.
+    fn with_owner<R>(&self, handle: u32, f: impl FnOnce(&mut TaskInner) -> R) -> Option<R> {
+        let mut active = self.active.borrow_mut();
+        let mut suspended = self.suspended.borrow_mut();
+        let mut next = self.next.borrow_mut();
+
+        active
+            .iter_mut()
+            .chain(suspended.values_mut())
+            .chain(std::iter::once(&mut *next))
+            .find(|inner| inner.pending.contains_key(&handle))
+            .map(f)
+    }
+
+    /// Initialize the task state for a new async export call.
     pub(crate) fn init(&self, export_call: Box<QjsCallContext>) {
         self.activate(TaskInner {
             export_call: Some(export_call),
-            ..TaskInner::default()
+            can_block: true,
+            ..self.next.take()
         });
     }
 
     /// Install one task for the duration of a run through the JS job queue.
     fn activate(&self, inner: TaskInner) {
-        let mut state = self.0.borrow_mut();
+        let mut state = self.active.borrow_mut();
         assert!(state.is_none(), "task state already active");
         *state = Some(inner);
+    }
+
+    /// Activate a suspended task while `f` runs JavaScript for a synchronous export.
+    ///
+    /// Exports that have not returned come first, since they are the likely ones to
+    /// wait for the synchronous call.
+    #[cfg(not(all(feature = "coop-threads", target_env = "p3")))]
+    fn lend(&self, f: impl FnOnce()) {
+        let set = self
+            .suspended
+            .borrow()
+            .iter()
+            .filter(|(_, inner)| !inner.cancel)
+            .min_by_key(|&(&set, inner)| (inner.returned, set))
+            .map(|(&set, _)| set);
+
+        let inner = set
+            .and_then(|set| self.suspended.borrow_mut().remove(&set))
+            .unwrap_or_else(|| self.next.take());
+
+        self.activate(inner);
+        f();
+        let inner = self.active.take().expect("no active task state");
+
+        if let Some(set) = set {
+            self.suspended.borrow_mut().insert(set, inner);
+        } else {
+            self.next.replace(inner);
+        }
     }
 
     pub(crate) fn completion(&self) -> Weak<RefCell<ExportCompletion>> {
@@ -351,7 +493,19 @@ impl TaskState {
 
     /// Restore the calling task's state when its callback resumes.
     pub(crate) fn restore(&self) {
-        self.activate(suspended::take());
+        self.resume(suspended::take());
+    }
+
+    /// Activate a suspended task to handle an event from its waitable set.
+    fn resume(&self, set: u32) {
+        let mut inner = self
+            .suspended
+            .borrow_mut()
+            .remove(&set)
+            .expect("missing suspended task state");
+
+        inner.can_block = true;
+        self.activate(inner);
     }
 
     /// Request cancellation without releasing buffers still owned by the host.
@@ -389,10 +543,7 @@ impl TaskState {
         handle: u32,
         token: &Rc<()>,
     ) -> rquickjs::Result<()> {
-        if !self.is_active() {
-            return Ok(());
-        }
-        let matches = self.with(|inner| {
+        let matches = self.with_owner(handle, |inner| {
             inner.pending.get(&handle).is_some_and(|entry| {
                 if entry.cancel {
                     return false;
@@ -400,10 +551,63 @@ impl TaskState {
                 matches!(&entry.op, Pending::ImportCall { token: active, .. } if Rc::ptr_eq(active, token))
             })
         });
-        if matches {
+
+        if matches == Some(true) {
             CancelRequest::Import.cancel(ctx, handle)?;
         }
+
         Ok(())
+    }
+
+    /// Cancel an operation and handle its final status, or return [`BLOCKED`] when
+    /// an event will deliver it.
+    ///
+    /// Cancelling can wait for the host, which only an async export may do. Any other
+    /// caller leaves the request to the export that owns the operation.
+    pub(crate) fn cancel_operation(
+        &self,
+        handle: u32,
+        builtin: CancelBuiltin,
+        handler: StatusHandler,
+    ) -> u32 {
+        let deferred = self
+            .with_owner(handle, |inner| inner.begin_cancel(handle, builtin, handler))
+            .expect("no pending entry for handle");
+
+        if deferred {
+            BLOCKED
+        } else {
+            self.request_cancel(handle, builtin, handler)
+        }
+    }
+
+    /// Ask the host to cancel an operation of the active task.
+    ///
+    /// Synchronous exports can run while this waits. They cannot wait themselves, so
+    /// they leave their own requests to this task.
+    fn request_cancel(&self, handle: u32, builtin: CancelBuiltin, handler: StatusHandler) -> u32 {
+        self.with(|inner| {
+            inner.unjoin(handle);
+            inner.can_block = false;
+        });
+
+        let status = unsafe { builtin(handle) };
+        self.with(|inner| inner.can_block = true);
+
+        if is_blocked_raw(status) {
+            self.with(|inner| inner.rejoin(handle));
+        } else {
+            handler(handle, status);
+        }
+
+        status
+    }
+
+    /// Request the cancellations that other exports left to the active task.
+    fn request_deferred_cancels(&self) {
+        while let Some((handle, builtin, handler)) = self.with(TaskInner::take_deferred_cancel) {
+            self.request_cancel(handle, builtin, handler);
+        }
     }
 
     fn handle_wakeup(&self, handle: u32) -> bool {
@@ -440,14 +644,6 @@ impl TaskState {
         })
     }
 
-    pub(crate) fn unjoin(&self, handle: u32) {
-        self.with(|inner| inner.unjoin(handle));
-    }
-
-    pub(crate) fn rejoin(&self, handle: u32) {
-        self.with(|inner| inner.rejoin(handle));
-    }
-
     /// Attach an async-iterator `return()` resolver to its pending stream read.
     ///
     /// The read callback completes both the original `next()` and the deferred
@@ -457,7 +653,7 @@ impl TaskState {
         handle: u32,
         resolve: Persistent<Function<'static>>,
     ) {
-        self.with(|inner| {
+        self.with_owner(handle, |inner| {
             let Some(PendingEntry {
                 op: Pending::StreamRead {
                     iterator_return, ..
@@ -472,35 +668,31 @@ impl TaskState {
                 iterator_return.replace(resolve).is_none(),
                 "stream iterator return already pending"
             );
-        });
+        })
+        .expect("no pending entry for handle");
     }
 
-    /// Return a canonical callback code and keep suspended state local to this task.
+    /// Return a canonical callback code and remember which task the callback resumes.
     pub(crate) fn poll() -> u32 {
-        let Some(inner) = Self::run_until_blocked() else {
+        let Some(set) = Self::run_until_blocked() else {
             return CallbackCode::Exit.encode(0);
         };
 
-        let set = inner
-            .waitable_set
-            .expect("suspended task has no waitable set");
-
-        suspended::save(inner);
+        suspended::save(set);
         CallbackCode::Wait.encode(set)
     }
 
     /// Drain ready jobs and leave QuickJS before starting any console writer.
-    fn run_until_blocked() -> Option<TaskInner> {
+    ///
+    /// Returns the waitable set of the task if it still waits for an event.
+    fn run_until_blocked() -> Option<u32> {
         let state = JsState::get();
         let pending = state.with_ctx(|ctx| {
             let task = ctx.task();
+            task.request_deferred_cancels();
 
             loop {
-                while execute_pending_job(ctx).expect("QuickJS job failed") {
-                    drain_resource_drops(ctx);
-                }
-
-                drain_resource_drops(ctx);
+                run_jobs(ctx);
 
                 // A sibling may have run our settlement callback. Lower and return
                 // the result here, with the owning task restored as the active task.
@@ -541,15 +733,16 @@ impl TaskState {
         pending
     }
 
-    /// Detach pending operations from the shared context, or release a finished task.
-    fn suspend_or_finish(&self, ctx: &Ctx<'_>) -> Option<TaskInner> {
-        let mut inner = self.0.borrow_mut().take().expect("no active task state");
+    /// Suspend the active task until its next event, or release it if it is finished.
+    fn suspend_or_finish(&self, ctx: &Ctx<'_>) -> Option<u32> {
+        let mut inner = self.active.take().expect("no active task state");
 
         if !inner.returned && !inner.cancel {
             inner.arm_wakeup();
         }
 
         if inner.pending.is_empty() && (inner.returned || inner.cancel) {
+            inner.close_wakeup(true);
             drop(inner.export_call.take());
             drain_resource_drops(ctx);
 
@@ -562,9 +755,25 @@ impl TaskState {
             }
             None
         } else {
-            Some(inner)
+            let set = inner
+                .waitable_set
+                .expect("suspended task has no waitable set");
+
+            inner.can_block = false;
+            let previous = self.suspended.borrow_mut().insert(set, inner);
+            assert!(previous.is_none(), "waitable set already has a task");
+            Some(set)
         }
     }
+}
+
+/// Run all ready jobs and release the resources they drop.
+fn run_jobs(ctx: &Ctx<'_>) {
+    while execute_pending_job(ctx).expect("QuickJS job failed") {
+        drain_resource_drops(ctx);
+    }
+
+    drain_resource_drops(ctx);
 }
 
 /// Dispatch host callbacks, including the private inter-export wakeup stream.

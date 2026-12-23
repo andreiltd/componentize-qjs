@@ -34,8 +34,7 @@ pub struct QjsCallContext {
     stack: Vec<Persistent<Value<'static>>>,
     /// A direct `future<T>` export may resolve to its payload instead of a handle.
     future_result: bool,
-    /// Only the outer sync call hands off work after lowering its last result.
-    #[cfg(all(feature = "coop-threads", target_env = "p3"))]
+    /// Only a sync export runs its promise jobs after lowering its last result.
     pub(crate) sync_export: bool,
     /// Tracks the current index per nested list iteration.
     iter_stack: SmallVec<[usize; 4]>,
@@ -74,9 +73,8 @@ impl QjsCallContext {
 
         self.borrows.clear();
 
-        #[cfg(all(feature = "coop-threads", target_env = "p3"))]
         if std::mem::take(&mut self.sync_export) {
-            crate::task::coop::finish_sync();
+            crate::task::finish_sync();
         }
     }
 

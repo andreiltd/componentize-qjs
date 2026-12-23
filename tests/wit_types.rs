@@ -4,6 +4,7 @@ mod common;
 
 use std::sync::OnceLock;
 
+use componentize_qjs::Runtime;
 use wasmtime::component::{Component, Val};
 
 use common::{ComponentInstance, TestCase};
@@ -50,6 +51,41 @@ fn test_sync_runtime_does_not_require_component_model_async() {
         .build()
         .unwrap()
         .run();
+}
+
+/// The WASI 0.2 runtime has no async exports that could run promise callbacks later.
+#[test]
+fn test_sync_runtime_runs_promise_jobs() {
+    let mut instance = TestCase::new()
+        .runtime(Runtime::DefaultSync)
+        .wit(
+            r#"
+            package test:promise-jobs;
+            world promise-jobs {
+                export handle: func();
+                export steps: func() -> u32;
+            }
+        "#,
+        )
+        .script(
+            r#"
+            let count = 0;
+            export async function handle() {
+                count++;
+                await null;
+                count++;
+                await null;
+                count++;
+            }
+            export function steps() { return count; }
+        "#,
+        )
+        .build()
+        .unwrap();
+
+    instance.call("handle", &[], 0);
+
+    assert_eq!(instance.call1("steps", &[]), Val::U32(3));
 }
 
 #[test]

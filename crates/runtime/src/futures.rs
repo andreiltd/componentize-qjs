@@ -69,7 +69,7 @@ pub(crate) struct FutureReadable<'js> {
 impl FutureReadable<'_> {
     fn new(type_index: u32, handle: u32) -> Self {
         Self {
-            end: CopyEnd::new_future(type_index, handle),
+            end: CopyEnd::new_future_reader(type_index, handle),
             promise: None,
         }
     }
@@ -106,7 +106,7 @@ pub(crate) struct FutureWritable {
 impl FutureWritable {
     fn new(type_index: u32, handle: u32) -> Self {
         Self {
-            end: CopyEnd::new_future(type_index, handle),
+            end: CopyEnd::new_future_writer(type_index, handle),
         }
     }
 }
@@ -263,11 +263,11 @@ fn finish_read<'js>(
         let mut readable = class.borrow_mut();
         readable.end.mark_completed(result);
 
-        let finished = if result == CopyResult::Cancelled {
+        let finished = if readable.end.is_closed() {
+            readable.end.begin_drop()?
+        } else {
             readable.promise = None;
             None
-        } else {
-            readable.end.begin_drop()?
         };
 
         (readable.end.type_index(), finished)
@@ -326,22 +326,15 @@ pub(crate) fn future_cancel_read<'js>(
     this: This<Class<'js, FutureReadable<'js>>>,
     ctx: Ctx<'js>,
 ) -> rquickjs::Result<Value<'js>> {
-    let (handle, type_index) = this.0.borrow().end.begin_cancel()?;
+    let (handle, type_index) = this.0.borrow_mut().end.begin_cancel()?;
     let ty = ctx.wit().future(type_index as usize);
-
-    ctx.task().unjoin(handle);
-    let code = unsafe { ty.cancel_read()(handle) };
+    let code = ctx
+        .task()
+        .cancel_operation(handle, ty.cancel_read(), handle_read_event);
 
     match unpack_copy_result(code) {
-        None => {
-            ctx.task().rejoin(handle);
-            this.0.borrow_mut().end.mark_cancel_blocked();
-            Ok(Value::new_undefined(ctx))
-        }
-        Some((_progress, result)) => {
-            handle_read_event(handle, code);
-            Ok(Value::new_number(ctx, result as u32 as f64))
-        }
+        None => Ok(Value::new_undefined(ctx)),
+        Some((_progress, result)) => Ok(Value::new_number(ctx, result as u32 as f64)),
     }
 }
 
@@ -407,21 +400,15 @@ pub(crate) fn future_cancel_write<'js>(
     this: This<Class<'js, FutureWritable>>,
     ctx: Ctx<'js>,
 ) -> rquickjs::Result<Value<'js>> {
-    let (handle, type_index) = this.0.borrow().end.begin_cancel()?;
+    let (handle, type_index) = this.0.borrow_mut().end.begin_cancel()?;
     let ty = ctx.wit().future(type_index as usize);
-    ctx.task().unjoin(handle);
-    let code = unsafe { ty.cancel_write()(handle) };
+    let code = ctx
+        .task()
+        .cancel_operation(handle, ty.cancel_write(), handle_write_event);
 
     match unpack_copy_result(code) {
-        None => {
-            ctx.task().rejoin(handle);
-            this.0.borrow_mut().end.mark_cancel_blocked();
-            Ok(Value::new_undefined(ctx))
-        }
-        Some((_progress, result)) => {
-            handle_write_event(handle, code);
-            Ok(Value::new_number(ctx, result as u32 as f64))
-        }
+        None => Ok(Value::new_undefined(ctx)),
+        Some((_progress, result)) => Ok(Value::new_number(ctx, result as u32 as f64)),
     }
 }
 

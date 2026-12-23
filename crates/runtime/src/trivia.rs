@@ -21,7 +21,8 @@ impl From<EndpointError> for rquickjs::Error {
         let (from, message) = match error {
             EndpointError::NotIdle(kind) => (kind, "operation requires an idle endpoint"),
             EndpointError::WrongType(kind) => (kind, "matching WIT type"),
-            EndpointError::InFlight(kind) => (kind, "cancel and await before dropping"),
+            EndpointError::InFlight(kind) => (kind, "cancel before dropping"),
+            EndpointError::WriteInFlight => ("future", "await the write before dropping"),
             EndpointError::NotCancellable(kind) => (kind, "cancel without active operation"),
             EndpointError::Dropped => ("object", "already dropped"),
         };

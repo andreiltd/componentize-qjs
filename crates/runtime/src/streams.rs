@@ -316,7 +316,8 @@ fn stream_read_impl<'js>(
 /// Update endpoint ownership before lifting, release closed handles outside the
 /// class borrow, and adapt the lifted value to the requested iterator shape.
 /// `close` completes an iterator's pending `return()`: drop the readable handle
-/// even if the copy was only cancelled, and resolve the read as `done`.
+/// even if the copy was only cancelled. The read then resolves as `done`, unless a
+/// value arrived first.
 fn finish_read<'js>(
     ctx: &Ctx<'js>,
     cls: &Class<'js, StreamReadable>,
@@ -329,17 +330,19 @@ fn finish_read<'js>(
     let (progress, result) =
         unpack_copy_result(code).expect("stream read completion must not block");
 
-    let (type_index, dropped_handle) = {
+    let (type_index, close, dropped_handle) = {
         let mut readable = cls.borrow_mut();
+        // The endpoint may also have been dropped while its cancellation was pending.
+        let close = close || readable.end.is_closed();
         readable.end.mark_completed(result);
 
-        let handle = if close || result == CopyResult::Dropped {
+        let handle = if close || readable.end.is_closed() {
             readable.end.begin_drop()?
         } else {
             None
         };
 
-        (readable.end.type_index(), handle)
+        (readable.end.type_index(), close, handle)
     };
 
     let ty = ctx.wit().stream(type_index as usize);
@@ -349,7 +352,7 @@ fn finish_read<'js>(
         unsafe { ty.drop_readable()(handle) };
     }
 
-    if close && iter {
+    if close && iter && progress == 0 {
         iterator_result(ctx, Value::new_undefined(ctx.clone()), true)
     } else {
         Ok(value)
@@ -377,7 +380,7 @@ fn finish_write<'js>(
         let mut writable = cls.borrow_mut();
         writable.end.mark_completed(result);
 
-        let handle = if result == CopyResult::Dropped {
+        let handle = if writable.end.is_closed() {
             writable.end.begin_drop()?
         } else {
             None
@@ -474,47 +477,19 @@ fn stream_iterator_return<'js>(
     this: This<Class<'js, StreamReadable>>,
     ctx: Ctx<'js>,
 ) -> rquickjs::Result<Value<'js>> {
-    let (has_handle, pending, cancellable) = {
-        let readable = this.0.borrow();
-        (
-            readable.end.has_handle(),
-            readable.end.is_pending(),
-            readable.end.can_cancel(),
-        )
-    };
-
-    if !has_handle {
-        return resolved_iterator_result(ctx.clone(), Value::new_undefined(ctx), true);
-    }
-
-    if !pending {
+    if !this.0.borrow().end.can_cancel() {
         stream_drop_readable(this, ctx.clone())?;
         return resolved_iterator_result(ctx.clone(), Value::new_undefined(ctx), true);
     }
 
-    if !cancellable {
-        return Err(rquickjs::Error::new_from_js(
-            "stream",
-            "iterator return while cancellation is in progress",
-        ));
-    }
-
-    let (handle, type_index) = this.0.borrow().end.begin_cancel()?;
-    let ty = ctx.wit().stream(type_index as usize);
     let (promise, resolve, _reject) = ctx.promise()?;
+    let (handle, type_index) = this.0.borrow_mut().end.begin_cancel()?;
+    let ty = ctx.wit().stream(type_index as usize);
 
-    ctx.task().unjoin(handle);
-
-    let code = unsafe { ty.cancel_read()(handle) };
     ctx.task()
         .set_stream_iterator_return(handle, Persistent::save(&ctx, resolve));
-
-    if is_blocked_raw(code) {
-        ctx.task().rejoin(handle);
-        this.0.borrow_mut().end.mark_cancel_blocked();
-    } else {
-        handle_read_event(handle, code);
-    }
+    ctx.task()
+        .cancel_operation(handle, ty.cancel_read(), handle_read_event);
 
     Ok(promise.into_value())
 }
@@ -523,19 +498,15 @@ pub(crate) fn stream_cancel_read<'js>(
     this: This<Class<'js, StreamReadable>>,
     ctx: Ctx<'js>,
 ) -> rquickjs::Result<Value<'js>> {
-    let (handle, type_index) = this.0.borrow().end.begin_cancel()?;
+    let (handle, type_index) = this.0.borrow_mut().end.begin_cancel()?;
     let ty = ctx.wit().stream(type_index as usize);
-    ctx.task().unjoin(handle);
-    let code = unsafe { ty.cancel_read()(handle) };
+    let code = ctx
+        .task()
+        .cancel_operation(handle, ty.cancel_read(), handle_read_event);
 
     match unpack_copy_result(code) {
-        None => {
-            ctx.task().rejoin(handle);
-            this.0.borrow_mut().end.mark_cancel_blocked();
-            Ok(Value::new_undefined(ctx))
-        }
+        None => Ok(Value::new_undefined(ctx)),
         Some((progress, result)) => {
-            handle_read_event(handle, code);
             let obj = Object::new(ctx.clone())?;
             obj.set("progress", progress)?;
             obj.set("result", result as u32)?;
@@ -654,19 +625,15 @@ pub(crate) fn stream_cancel_write<'js>(
     this: This<Class<'js, StreamWritable>>,
     ctx: Ctx<'js>,
 ) -> rquickjs::Result<Value<'js>> {
-    let (handle, type_index) = this.0.borrow().end.begin_cancel()?;
+    let (handle, type_index) = this.0.borrow_mut().end.begin_cancel()?;
     let ty = ctx.wit().stream(type_index as usize);
-    ctx.task().unjoin(handle);
-    let code = unsafe { ty.cancel_write()(handle) };
+    let code = ctx
+        .task()
+        .cancel_operation(handle, ty.cancel_write(), handle_write_event);
 
     match unpack_copy_result(code) {
-        None => {
-            ctx.task().rejoin(handle);
-            this.0.borrow_mut().end.mark_cancel_blocked();
-            Ok(Value::new_undefined(ctx))
-        }
+        None => Ok(Value::new_undefined(ctx)),
         Some((progress, result)) => {
-            handle_write_event(handle, code);
             let obj = Object::new(ctx.clone())?;
             obj.set("progress", progress)?;
             obj.set("result", result as u32)?;
