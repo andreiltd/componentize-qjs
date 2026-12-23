@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.1](https://github.com/andreiltd/componentize-qjs/compare/v0.7.0...v0.7.1) - 2026-12-23
+
+### Bug Fixes
+
+- run promise jobs after synchronous exports ([#141](https://github.com/andreiltd/componentize-qjs/pull/141))
+- *(deps)* update rust dependencies to v52 ([#119](https://github.com/andreiltd/componentize-qjs/pull/119))
+
+### Miscellaneous
+
+- bump transient deps ([#138](https://github.com/andreiltd/componentize-qjs/pull/138))
+
 ## [0.7.0](https://github.com/andreiltd/componentize-qjs/compare/v0.6.2...v0.7.0) - 2026-12-21
 
 ### Bug Fixes
