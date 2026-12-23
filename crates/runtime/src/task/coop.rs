@@ -6,7 +6,7 @@ use std::thread;
 
 use super::{TaskInner, TaskState, handle_event};
 use crate::abi::{Event, waitable_set_wait};
-use crate::{CtxExt, JsState, with_ctx};
+use crate::{CtxExt, with_ctx};
 
 unsafe extern "C" {
     fn __wasilibc_task_context_get() -> *mut c_void;
@@ -15,22 +15,22 @@ unsafe extern "C" {
 
 /// SDK 35 shares TLS between implicit threads. Its task hook saves this slot
 /// across callback suspension instead of switching the whole TLS block.
-pub(crate) fn save(task: TaskInner) {
+pub(crate) fn save(set: u32) {
     // SAFETY: the slot belongs exclusively to this task until its next callback.
     unsafe {
         assert!(__wasilibc_task_context_get().is_null());
-        __wasilibc_task_context_set(Box::into_raw(Box::new(task)).cast());
+        __wasilibc_task_context_set(ptr::without_provenance_mut(set as usize));
     }
 }
 
-/// Take back the box left by `save` before running any more JavaScript.
-pub(crate) fn take() -> TaskInner {
-    // SAFETY: only `save` populates this slot, and we clear it before taking ownership.
+/// Clear the waitable set left by `save` before running any more JavaScript.
+pub(crate) fn take() -> u32 {
+    // SAFETY: only `save` populates this slot, and the value is never dereferenced.
     unsafe {
-        let ptr = __wasilibc_task_context_get();
-        assert!(!ptr.is_null(), "missing suspended task state");
+        let set = __wasilibc_task_context_get();
+        assert!(!set.is_null(), "missing suspended task state");
         __wasilibc_task_context_set(ptr::null_mut());
-        *Box::from_raw(ptr.cast())
+        set.addr() as u32
     }
 }
 
@@ -47,14 +47,9 @@ impl TaskState {
 /// Drain jobs queued by the call and result lowering. Hand blocked operations
 /// to a worker before post-return, where host calls are forbidden.
 pub(crate) fn finish_sync() {
-    let Some(task) = TaskState::run_until_blocked() else {
+    let Some(set) = TaskState::run_until_blocked() else {
         return;
     };
-
-    // Only the handle is Send. Release the map borrow before spawn can switch threads.
-    let set = task.waitable_set.expect("worker has no waitable set");
-    let previous = JsState::get().worker_tasks.borrow_mut().insert(set, task);
-    assert!(previous.is_none(), "waitable set already has a worker");
 
     // Leave room for native frames in addition to QuickJS's 1 MiB stack limit.
     spawn(2 << 20, move || run(set));
@@ -70,26 +65,18 @@ pub(crate) fn spawn(stack_size: usize, work: impl FnOnce() + Send + 'static) {
     drop(worker);
 }
 
-/// Claim the task once, then wait outside QuickJS between events.
+/// Wait for events outside QuickJS until the task is finished.
 fn run(set: u32) {
-    let mut task = JsState::get()
-        .worker_tasks
-        .borrow_mut()
-        .remove(&set)
-        .expect("missing cooperative worker task");
-
     loop {
         let mut payload = [0; 2];
         // SAFETY: the task owns this set and the ABI writes two u32s on this stack.
         let code = unsafe { waitable_set_wait(set, payload.as_mut_ptr()) };
 
-        with_ctx(|ctx| ctx.task().activate(task));
+        with_ctx(|ctx| ctx.task().resume(set));
         handle_event(Event::decode(code, payload[0], payload[1]));
 
-        let Some(next) = TaskState::run_until_blocked() else {
+        if TaskState::run_until_blocked().is_none() {
             return;
-        };
-
-        task = next;
+        }
     }
 }

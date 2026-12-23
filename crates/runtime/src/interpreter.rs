@@ -28,7 +28,7 @@ impl Interpreter for QjsInterpreter {
                 .expect("Failed to store WIT userdata");
             ctx.store_userdata(ResourceTable::default())
                 .expect("Failed to store ResourceTable userdata");
-            ctx.store_userdata(TaskState::new())
+            ctx.store_userdata(TaskState::default())
                 .expect("Failed to store TaskState userdata");
             ctx.store_userdata(WitImportRegistry::new(wit))
                 .expect("Failed to store WIT import registry");
@@ -44,10 +44,8 @@ impl Interpreter for QjsInterpreter {
     fn export_call(_wit: Wit, func: ExportFunction, cx: &mut Self::CallCx<'_>) {
         with_ctx(|ctx| {
             #[cfg(all(feature = "coop-threads", target_env = "p3"))]
-            {
-                ctx.task().init_sync();
-                cx.sync_export = true;
-            }
+            ctx.task().init_sync();
+            cx.sync_export = true;
 
             let call = prepare_export(ctx, func, cx.drain_values())
                 .catch(ctx)

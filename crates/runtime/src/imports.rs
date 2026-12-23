@@ -7,7 +7,7 @@ use rquickjs::{CatchResultExt, Ctx, Function, Persistent, Value};
 use smallvec::SmallVec;
 use wit_dylib_ffi::{ImportFunction, Type};
 
-use crate::abi::{SubtaskState, is_blocked_raw, subtask_cancel, subtask_drop};
+use crate::abi::{SubtaskState, subtask_cancel, subtask_drop};
 use crate::resources::validate_imported_resource;
 use crate::result::{JsCompletion, ResultBoundary};
 use crate::task::Pending;
@@ -158,17 +158,20 @@ impl ImportCall {
 
 /// Request cancellation of a pending import subtask.
 ///
-/// A blocked request rejoins the subtask; its final event settles the promise.
+/// The final state settles the promise, now or in a later event.
 pub(crate) fn cancel_subtask(ctx: &Ctx<'_>, handle: u32) {
-    ctx.task().unjoin(handle);
-    let code = unsafe { subtask_cancel(handle) };
+    /// Local wrapper, since the component linker cannot resolve the address of an
+    /// imported function.
+    unsafe extern "C" fn request(handle: u32) -> u32 {
+        unsafe { subtask_cancel(handle) }
+    }
 
-    if is_blocked_raw(code) {
-        ctx.task().rejoin(handle);
-    } else {
-        let state = SubtaskState::try_from(code).expect("invalid cancellation state");
+    fn settle(handle: u32, status: u32) {
+        let state = SubtaskState::try_from(status).expect("invalid cancellation state");
         handle_subtask(handle, state);
     }
+
+    ctx.task().cancel_operation(handle, request, settle);
 }
 
 /// Reconcile a host subtask event with its pending import promise.

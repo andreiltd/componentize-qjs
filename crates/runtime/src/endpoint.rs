@@ -9,8 +9,10 @@ pub(crate) enum EndpointError {
     NotIdle(&'static str),
     /// The endpoint belongs to a different WIT stream/future type.
     WrongType(&'static str),
-    /// An outstanding operation must settle before disposal.
+    /// An outstanding operation must settle or be cancelled before disposal.
     InFlight(&'static str),
+    /// A future's write must settle before disposal, even if it has been cancelled.
+    WriteInFlight,
     /// Only a pending, not-yet-cancelled operation can be cancelled.
     NotCancellable(&'static str),
     /// Ownership has already been transferred or released.
@@ -23,13 +25,15 @@ enum CopyState {
     Idle,
     Copying,
     Cancelling,
+    Closing,
     Done,
 }
 
 /// Streams are reusable; futures are consumed by their first successful copy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CopyKind {
-    Future,
+    FutureReader,
+    FutureWriter,
     Stream,
 }
 
@@ -37,7 +41,7 @@ impl CopyKind {
     /// Describe the endpoint in conversion errors.
     fn label(self) -> &'static str {
         match self {
-            Self::Future => "future",
+            Self::FutureReader | Self::FutureWriter => "future",
             Self::Stream => "stream",
         }
     }
@@ -65,10 +69,20 @@ impl CopyEnd {
         }
     }
 
-    /// Create an idle future endpoint.
-    pub(crate) fn new_future(type_index: u32, handle: u32) -> Self {
+    /// Create the idle readable end of a future.
+    pub(crate) fn new_future_reader(type_index: u32, handle: u32) -> Self {
         Self {
-            kind: CopyKind::Future,
+            kind: CopyKind::FutureReader,
+            type_index,
+            handle: Some(handle),
+            state: CopyState::Idle,
+        }
+    }
+
+    /// Create the idle writable end of a future.
+    pub(crate) fn new_future_writer(type_index: u32, handle: u32) -> Self {
+        Self {
+            kind: CopyKind::FutureWriter,
             type_index,
             handle: Some(handle),
             state: CopyState::Idle,
@@ -80,19 +94,14 @@ impl CopyEnd {
         self.type_index
     }
 
-    /// Whether the endpoint still owns a handle, even if its operation is done.
+    /// Whether the endpoint has neither been dropped nor transferred.
     pub(crate) fn has_handle(&self) -> bool {
-        self.handle.is_some()
+        self.handle.is_some() && self.state != CopyState::Closing
     }
 
     /// Whether no further values can be copied through this endpoint.
     pub(crate) fn is_closed(&self) -> bool {
-        self.state == CopyState::Done
-    }
-
-    /// Whether an operation or its cancellation still owns the endpoint.
-    pub(crate) fn is_pending(&self) -> bool {
-        matches!(self.state, CopyState::Copying | CopyState::Cancelling)
+        matches!(self.state, CopyState::Closing | CopyState::Done)
     }
 
     /// Whether an outstanding operation can receive its first cancel request.
@@ -130,23 +139,38 @@ impl CopyEnd {
         Ok(handle)
     }
 
-    /// Close a settled endpoint and return its handle exactly once.
+    /// Close an endpoint and return its handle exactly once.
+    ///
+    /// A cancellation in progress keeps the handle. Once it settles, the endpoint is
+    /// closed and another call returns the handle. A future's writer stays open instead,
+    /// because it still owes a value after a cancelled write.
     pub(crate) fn begin_drop(&mut self) -> Result<Option<u32>, EndpointError> {
-        if self.is_pending() {
-            return Err(EndpointError::InFlight(self.kind.label()));
+        match (self.state, self.kind) {
+            (CopyState::Copying | CopyState::Cancelling, CopyKind::FutureWriter) => {
+                Err(EndpointError::WriteInFlight)
+            }
+            (CopyState::Copying, _) => Err(EndpointError::InFlight(self.kind.label())),
+            (CopyState::Cancelling | CopyState::Closing, _) => {
+                self.state = CopyState::Closing;
+                Ok(None)
+            }
+            (CopyState::Idle | CopyState::Done, _) => {
+                self.state = CopyState::Done;
+                Ok(self.handle.take())
+            }
         }
-
-        self.state = CopyState::Done;
-        Ok(self.handle.take())
     }
 
-    /// Validate a pending copy before issuing a cancellation request.
-    pub(crate) fn begin_cancel(&self) -> Result<(u32, u32), EndpointError> {
+    /// Start cancelling a pending copy, which retains ownership until it settles.
+    ///
+    /// Do this before calling the host, since other exports can run while it waits.
+    pub(crate) fn begin_cancel(&mut self) -> Result<(u32, u32), EndpointError> {
         if !self.can_cancel() {
             return Err(EndpointError::NotCancellable(self.kind.label()));
         }
 
         let handle = self.handle.ok_or(EndpointError::Dropped)?;
+        self.state = CopyState::Cancelling;
         Ok((handle, self.type_index))
     }
 
@@ -158,20 +182,19 @@ impl CopyEnd {
 
     /// Finish a copy, permitting retries after cancellation but not after closure.
     pub(crate) fn mark_completed(&mut self, result: CopyResult) {
-        debug_assert!(!self.is_closed());
+        debug_assert_ne!(self.state, CopyState::Done);
+
+        if self.state == CopyState::Closing {
+            self.state = CopyState::Done;
+            return;
+        }
 
         self.state = match (result, self.kind) {
-            (CopyResult::Dropped, _) | (CopyResult::Completed, CopyKind::Future) => CopyState::Done,
             (CopyResult::Cancelled, _) | (CopyResult::Completed, CopyKind::Stream) => {
                 CopyState::Idle
             }
+            (CopyResult::Dropped | CopyResult::Completed, _) => CopyState::Done,
         };
-    }
-
-    /// Retain ownership when the cancellation request itself blocks.
-    pub(crate) fn mark_cancel_blocked(&mut self) {
-        debug_assert_eq!(self.state, CopyState::Copying);
-        self.state = CopyState::Cancelling;
     }
 }
 
@@ -196,14 +219,15 @@ mod tests {
             future: bool,
             blocked: bool,
             cancelled: bool,
+            dropped: bool,
             result: CopyResult
         ) -> TestResult {
-            if cancelled && !blocked {
+            if (cancelled && !blocked) || (dropped && !cancelled) {
                 return TestResult::discard();
             }
 
             let mut end = if future {
-                CopyEnd::new_future(3, 7)
+                CopyEnd::new_future_reader(3, 7)
             } else {
                 CopyEnd::new_stream(3, 7)
             };
@@ -215,28 +239,54 @@ mod tests {
                 assert!(end.begin_op().is_err());
                 assert!(end.begin_drop().is_err());
                 assert!(end.begin_transfer(3).is_err());
-                assert_eq!(end.begin_cancel(), Ok((7, 3)));
             }
 
             if cancelled {
-                end.mark_cancel_blocked();
+                assert_eq!(end.begin_cancel(), Ok((7, 3)));
                 assert!(end.begin_cancel().is_err());
-                assert!(end.begin_drop().is_err());
+                assert!(end.begin_transfer(3).is_err());
+                assert!(end.has_handle());
+            }
+
+            if dropped {
+                assert_eq!(end.begin_drop(), Ok(None));
+                assert_eq!(end.begin_drop(), Ok(None));
+                assert!(end.is_closed());
+                assert!(!end.has_handle());
             }
 
             end.mark_completed(result);
-            let closed = result == CopyResult::Dropped
+            let closed = dropped
+                || result == CopyResult::Dropped
                 || (future && result == CopyResult::Completed);
 
             assert_eq!(end.is_closed(), closed);
             assert_eq!(end.begin_op().is_err(), closed);
 
-            assert!(!end.is_pending());
+            assert!(!end.can_cancel());
             assert_eq!(end.begin_drop(), Ok(Some(7)));
             assert_eq!(end.begin_drop(), Ok(None));
 
             TestResult::passed()
         }
+    }
+
+    /// The writer of a future stays open until a write settles, and after a cancelled one.
+    #[test]
+    fn future_writer_disposal() {
+        let mut end = CopyEnd::new_future_writer(3, 7);
+        end.mark_blocked();
+        assert_eq!(end.begin_drop(), Err(EndpointError::WriteInFlight));
+
+        assert_eq!(end.begin_cancel(), Ok((7, 3)));
+        assert_eq!(end.begin_drop(), Err(EndpointError::WriteInFlight));
+
+        end.mark_completed(CopyResult::Cancelled);
+        assert_eq!(end.begin_op(), Ok((7, 3)));
+
+        end.mark_completed(CopyResult::Completed);
+        assert!(end.begin_op().is_err());
+        assert_eq!(end.begin_drop(), Ok(Some(7)));
     }
 
     /// Failed transfers preserve ownership; successful transfers consume it.

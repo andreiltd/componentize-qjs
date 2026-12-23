@@ -79,17 +79,28 @@ For a JS `async` function the call Promise settles first. In both cases
 lowering checks for an explicit endpoint before adapting a payload, so a
 numeric payload cannot be mistaken for a canonical handle.
 
-The standalone `--coop-threads` runtime also activates a task for a synchronous
-export. `wit-dylib` lowers the result after the JS call, so the task stays active
-through result getters and stream/future adaptation. When the last result value
-has been lowered, the runtime releases incoming borrows and drains ready jobs.
-If operations block, the runtime stores the task in `JsState` and passes only
-its waitable-set handle to a detached Rust thread. The thread can start before
-`spawn` returns, so the task must already be available. The worker claims it
-once, waits outside QuickJS, and exits when no operations remain. This handoff
-happens before canonical post-return, where host calls are forbidden. Async
-exports still use callbacks, with suspended state in WASI libc's per-task
-context slot.
+`wit-dylib` lowers the result of a synchronous export after the JS call. When the
+last result value has been lowered, the runtime releases incoming borrows and
+drains ready jobs. This happens before canonical post-return, where host calls
+are forbidden.
+
+In the bundled runtimes a synchronous export has no task of its own, because it
+cannot wait for host events. While jobs are drained, the runtime activates the
+task of a suspended async export, preferring one that has not returned yet. That
+task then owns the operations the jobs start. If no export is suspended, they
+belong to the task of the next async export. The WASI 0.2 runtimes have no async
+operations and drain jobs without a task.
+
+The standalone `--coop-threads` runtime activates a task for the synchronous
+export itself, from before the JS call until the jobs are drained. If operations
+block, the runtime passes the task's waitable-set handle to a detached Rust
+thread. The thread can start before `spawn` returns, so the task must already be
+stored. The worker resumes it for each event, waits outside QuickJS, and exits
+when no operations remain.
+
+`TaskState` stores suspended tasks by waitable-set handle. Async exports use
+callbacks, and the implicit thread of each one keeps only that handle to find its
+task again.
 
 ---
 
@@ -118,8 +129,7 @@ type exists.
 WIT function boundaries use this adapter automatically. When a JavaScript
 iterable is passed to or returned from a WIT function, the expected stream type
 comes from that function's signature. Iterable adaptation requires an active
-task: an async export in the bundled runtimes, or either kind of export in the
-cooperative runtime.
+task, which a synchronous export has only in the cooperative runtime.
 
 ### `wit.Future(type)`
 
@@ -190,7 +200,7 @@ Readable endpoint of a component-model stream.
 | `read(count?)` | Read up to `count` items (default 1). Returns a Promise resolving to an Array (or Uint8Array for `stream<u8>`). |
 | `next()` | Read the next async-iterator value. `stream<u8>` yields bounded `Uint8Array` chunks. |
 | `return()` | End iteration and release the readable handle. |
-| `cancelRead()` | Cancel an in-progress async read. Returns `{ progress, result }` or `undefined` if the cancel itself blocks. |
+| `cancelRead()` | Cancel an in-progress async read. Returns `{ progress, result }` or `undefined` if the operation settles later. |
 | `drop()` | Drop the readable end, releasing the underlying handle. |
 | `[Symbol.asyncIterator]()` | Return this readable as a one-shot async iterator. |
 | `[Symbol.dispose]()` | Alias for `drop()`. |
@@ -205,7 +215,7 @@ Writable endpoint of a component-model stream.
 | `writeOne(value)` | Write exactly one item, including list and tuple values represented by JavaScript arrays. |
 | `writeAll(buffer)` | Write all items from buffer, calling `write` repeatedly. Returns a Promise resolving to the total count written. |
 | `writeIterableItem(value)` | Write one iterable yield. Matching numeric typed arrays are written as batches; all other values are written as one WIT item. Returns a Promise resolving to whether the complete value was written. |
-| `cancelWrite()` | Cancel an in-progress async write. Returns `{ progress, result }` or `undefined` if the cancel itself blocks. |
+| `cancelWrite()` | Cancel an in-progress async write. Returns `{ progress, result }` or `undefined` if the operation settles later. |
 | `drop()` | Drop the writable end, releasing the underlying handle. |
 | `[Symbol.dispose]()` | Alias for `drop()`. |
 
@@ -231,14 +241,14 @@ operation without hiding JavaScript references from the garbage collector.
 | Method | Description |
 |---|---|
 | `read()` | Read the future value. Returns a Promise that resolves with the value or rejects if the writer was dropped/cancelled. |
-| `cancelRead()` | Cancel an in-progress async read. Returns the `CopyResult` code or `undefined` if the cancel blocks. |
+| `cancelRead()` | Cancel an in-progress async read. Returns the `CopyResult` code or `undefined` if the operation settles later. |
 | `drop()` | Drop the readable end. |
 | `[Symbol.dispose]()` | Alias for `drop()`. |
 
 A terminal read releases the canonical handle and keeps the settled Promise
 until disposal. A cancelled read instead clears the cached Promise and keeps
-the handle, allowing a new `read()` to retry. A completed future cannot be
-written a second time.
+the handle, allowing a new `read()` to retry, unless the endpoint was dropped in
+the meantime. A completed future cannot be written a second time.
 
 ### `FutureWritable`
 
@@ -247,13 +257,20 @@ Writable endpoint of a component-model future.
 | Method | Description |
 |---|---|
 | `write(value)` | Write a value to the future. Returns a Promise resolving to `true` on success, `false` otherwise. |
-| `cancelWrite()` | Cancel an in-progress async write. Returns the `CopyResult` code or `undefined` if the cancel blocks. |
+| `cancelWrite()` | Cancel an in-progress async write. Returns the `CopyResult` code or `undefined` if the operation settles later. |
 | `drop()` | Drop the writable end. |
 | `[Symbol.dispose]()` | Alias for `drop()`. |
 
 All endpoint disposal methods use the well-known `Symbol.dispose`, not
 `Symbol.for("dispose")`. Disposal and ownership transfer reject endpoints with
-an in-progress operation; cancellation must settle first.
+an in-progress operation. Once its cancellation has been requested, disposal is
+accepted and the settling operation releases the handle. Ownership transfer has
+to wait until the operation has settled.
+
+The canonical ABI traps when the writable end of a future is dropped before a
+write has delivered the value or found that the reader is gone. A cancelled write
+does neither, so disposal is rejected until it settles. Another `write()` can then
+deliver the value.
 
 ### Imported Resources
 
@@ -283,6 +300,12 @@ Cancellation unjoins each pending waitable before invoking its cancellation
 intrinsic. An immediate completion uses the normal completion handler; a
 blocked cancellation rejoins the waitable and retains its conversion context,
 callbacks, and ABI buffer until completion.
+
+The intrinsic can wait for the host, which traps in a synchronous task. Only the
+async export that owns an operation, or its cooperative worker, therefore invokes
+it. Any other caller, including a synchronous export that runs during this wait,
+marks the operation as cancelled and wakes the owner through its private stream.
+If the operation completes before the owner makes the request, it settles normally.
 
 Cancelled async imports reject their JavaScript Promises. During task
 cancellation, new asynchronous operations are rejected and export completion

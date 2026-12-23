@@ -265,8 +265,7 @@ Promise rejects with `async import cancelled`; a call that finishes first may
 still resolve normally. The enclosing export remains active, so its catch/finally
 blocks can await further host operations.
 Await the original Promise before releasing resources it borrowed.
-Call `cancel()` from the same async export invocation that started the import;
-it has no effect from another export invocation.
+Any export can call `cancel()`, including a synchronous one.
 
 Calls that complete immediately may have no `cancel` method; use optional
 chaining when completion timing is unknown. Repeated cancellation is harmless,
@@ -336,6 +335,53 @@ class Counter {
 export const counterApi = { Counter };
 ```
 
+### Promises in synchronous exports
+
+Promise callbacks queued by a synchronous export run after its result has been
+converted and before the call returns to the host. An async export can therefore
+wait for a value that a synchronous callback delivers:
+
+```wit
+package example:inbox;
+
+world inbox {
+    export next-message: async func() -> string;
+    export on-message: func(message: string);
+}
+```
+
+```js
+let deliver;
+
+export async function nextMessage() {
+    return new Promise(resolve => { deliver = resolve; });
+}
+
+export function onMessage(message) {
+    deliver?.(message);
+}
+```
+
+These callbacks cannot change the result of the synchronous export, but the host
+receives it only after they have run. Borrowed resources passed to the export
+have expired by then. If the call arrives while another export is waiting in the
+middle of its JavaScript, for example in `cancel()`, the callbacks run once that
+export continues.
+
+A callback that blocks, such as a loop around `pollable.block()` from WASI 0.2,
+keeps the call from returning. Start such a loop from an async export instead.
+A synchronous export cannot wait for WASI 0.3 operations, and neither can these
+callbacks. In a WASI 0.3 component, a `console` call therefore traps if the host
+does not accept the output immediately.
+
+With WASI 0.3 promise callbacks may start async imports and stream or future
+operations, which complete while an async export is running: one that is already
+waiting, or the next one the host calls. In a world without async exports the
+host still performs these operations, but their Promises stay pending and
+cancelling them has no effect. Use the standalone runtime described in the next
+section for such a world. The bundled runtimes do not allow starting such
+operations directly in the body of a synchronous export.
+
 ### Background work from synchronous exports
 
 Prefer `async func` when you control the WIT. If an existing interface requires
@@ -366,7 +412,7 @@ scalar-only worlds or `--stub-wasi`. In Wasmtime, set
 `config.wasm_component_model_threading(true)` and drive the store with
 `run_concurrent` while awaiting results. Stackful async is not required.
 
-The four bundled runtimes are unchanged. Select the standalone file with
+The four bundled runtimes never start a worker. Select the standalone file with
 `Runtime::Custom(&bytes)` in Rust or `runtime` / `runtimeBytes` in Node.js.
 
 ### Streams
@@ -482,6 +528,11 @@ constants at runtime.
 | `cancelWrite()` | result or `undefined` | Cancel an in-progress write |
 | `drop()` | `void` | Release the stream handle |
 
+`cancelRead()` and `cancelWrite()` return `undefined` when the cancellation
+cannot finish right away, for example in a synchronous export. The Promise of
+the cancelled operation settles later. Await it before starting another operation
+on that endpoint or transferring it. The same applies to futures.
+
 ### Futures
 
 A received `future<T>` is lazy. `await input`, `input.then(...)` and
@@ -537,7 +588,7 @@ one future type.
 | Method | Returns | Description |
 |--------|---------|-------------|
 | `read()` | `Promise<T>` | Read the single value, reusing the cached Promise |
-| `cancelRead()` | result or `undefined` | Cancel the pending read, rejecting its Promise and allowing a retry |
+| `cancelRead()` | result or `undefined` | Cancel the pending read. Unless a value arrives first, its Promise rejects and `read()` can be called again |
 | `drop()` | `void` | Release the future handle |
 
 **FutureWritable methods:**
@@ -564,8 +615,14 @@ via `Symbol.dispose`. In environments that support `using`:
 ```
 
 The factory's `{ readable, writable }` pair is not itself disposable.
-Complete an endpoint's pending operation (or cancel it and await its
-settlement) before leaving its `using` scope or calling `.drop()`.
+Complete or cancel an endpoint's pending operation before leaving its `using`
+scope or calling `.drop()`. If the cancellation has not finished yet, the handle
+is released once it has.
+
+The `writable` of a future can only be dropped once a write has delivered the
+value or found that the reader is gone. Before that, `.drop()` throws if a write
+is pending or being cancelled, and traps otherwise.
+
 Host-requested task cancellation retains pending ABI buffers until the host
 acknowledges each operation's completion or cancellation.
 
