@@ -41,7 +41,7 @@ wit-component = { version = "0.263", features = ["dummy-module"] }
 wit-dylib = "0.263"
 wasmtime.workspace = true
 wasmtime-wasi.workspace = true
-wasmtime-wizer = { version = "51.0.2", features = ["component-model", "wasmtime"] }
+wasmtime-wizer = { version = "52.0.0", features = ["component-model", "wasmtime"] }
 wasm-compose = { version = "0.263", default-features = false }
 wasm-encoder = { version = "0.263", features = ["wasmparser"] }
 wasmparser = "0.263"
