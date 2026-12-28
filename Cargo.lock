@@ -419,7 +419,7 @@ dependencies = [
  "num_enum",
  "quickcheck",
  "rquickjs",
- "smallvec",
+ "smallvec 2.0.0",
  "wit-bindgen 0.63.0",
  "wit-dylib-ffi",
 ]
@@ -531,7 +531,7 @@ dependencies = [
  "serde",
  "serde_derive",
  "sha2",
- "smallvec",
+ "smallvec 1.16.6",
  "target-lexicon",
  "wasmtime-internal-core",
 ]
@@ -585,7 +585,7 @@ dependencies = [
  "cranelift-codegen",
  "hashbrown 0.17.1",
  "log",
- "smallvec",
+ "smallvec 1.16.6",
 ]
 
 [[package]]
@@ -1151,7 +1151,7 @@ dependencies = [
  "icu_normalizer_data",
  "icu_properties",
  "icu_provider",
- "smallvec",
+ "smallvec 1.16.6",
  "zerovec",
 ]
 
@@ -1209,7 +1209,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3b0875f23caa03898994f6ddc501886a45c7d3d62d04d2d90788d47be1b1e4de"
 dependencies = [
  "idna_adapter",
- "smallvec",
+ "smallvec 1.16.6",
  "utf8_iter",
 ]
 
@@ -1784,7 +1784,7 @@ dependencies = [
  "oxc_str",
  "oxc_syntax",
  "rustc-hash",
- "smallvec",
+ "smallvec 1.16.6",
 ]
 
 [[package]]
@@ -1818,7 +1818,7 @@ dependencies = [
  "memchr",
  "oxc_span",
  "percent-encoding",
- "smallvec",
+ "smallvec 1.16.6",
  "textwrap",
  "unicode-segmentation",
  "unicode-width",
@@ -1843,7 +1843,7 @@ dependencies = [
  "oxc_span",
  "oxc_str",
  "oxc_syntax",
- "smallvec",
+ "smallvec 1.16.6",
  "zmij_ecma",
 ]
 
@@ -1997,7 +1997,7 @@ dependencies = [
  "oxc_syntax",
  "rustc-hash",
  "self_cell",
- "smallvec",
+ "smallvec 1.16.6",
 ]
 
 [[package]]
@@ -2086,7 +2086,7 @@ dependencies = [
  "cfg-if",
  "libc",
  "redox_syscall",
- "smallvec",
+ "smallvec 1.16.6",
  "windows-link",
 ]
 
@@ -2392,7 +2392,7 @@ dependencies = [
  "log",
  "rustc-hash",
  "serde",
- "smallvec",
+ "smallvec 1.16.6",
 ]
 
 [[package]]
@@ -2724,6 +2724,12 @@ checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
 dependencies = [
  "serde",
 ]
+
+[[package]]
+name = "smallvec"
+version = "2.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "67e30a71d94fb456138fe66a47afec4a944113e0ae911e6f58237c089ed39915"
 
 [[package]]
 name = "smawk"
@@ -3234,7 +3240,7 @@ dependencies = [
  "indexmap",
  "log",
  "petgraph",
- "smallvec",
+ "smallvec 1.16.6",
  "wasm-encoder 0.263.0",
  "wasmparser 0.263.0",
  "wat",
@@ -3250,7 +3256,7 @@ dependencies = [
  "indexmap",
  "log",
  "petgraph",
- "smallvec",
+ "smallvec 1.16.6",
  "wasm-encoder 0.264.0",
  "wasmparser 0.264.0",
  "wat",
@@ -3439,7 +3445,7 @@ dependencies = [
  "serde",
  "serde_derive",
  "serde_json",
- "smallvec",
+ "smallvec 1.16.6",
  "target-lexicon",
  "wasm-compose 0.264.0",
  "wasm-encoder 0.264.0",
@@ -3482,7 +3488,7 @@ dependencies = [
  "semver",
  "serde",
  "serde_derive",
- "smallvec",
+ "smallvec 1.16.6",
  "target-lexicon",
  "wasm-encoder 0.264.0",
  "wasmparser 0.264.0",
@@ -3560,7 +3566,7 @@ dependencies = [
  "itertools 0.14.0",
  "log",
  "object",
- "smallvec",
+ "smallvec 1.16.6",
  "target-lexicon",
  "wasmparser 0.264.0",
  "wasmtime-environ",
