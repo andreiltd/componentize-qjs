@@ -4064,7 +4064,7 @@ dependencies = [
 [[package]]
 name = "wit-dylib-ffi"
 version = "0.1.0"
-source = "git+https://github.com/bytecodealliance/wasm-tools?tag=v1.263.0#7a2fa422cdf9aeeaf488a2acac8bc94a078bfa32"
+source = "git+https://github.com/bytecodealliance/wasm-tools?tag=v1.264.0#9929c14cfcaf56a0024eb43f7e41495bcda14cbc"
 
 [[package]]
 name = "wit-parser"
