@@ -37,14 +37,14 @@ bytes = "1"
 oxc_resolver = "11.21.0"
 tokio.workspace = true
 wit-parser.workspace = true
-wit-component = { version = "0.263", features = ["dummy-module"] }
-wit-dylib = "0.263"
+wit-component = { version = "0.264", features = ["dummy-module"] }
+wit-dylib = "0.264"
 wasmtime.workspace = true
 wasmtime-wasi.workspace = true
 wasmtime-wizer = { version = "52.0.0", features = ["component-model", "wasmtime"] }
-wasm-compose = { version = "0.263", default-features = false }
-wasm-encoder = { version = "0.263", features = ["wasmparser"] }
-wasmparser = "0.263"
+wasm-compose = { version = "0.264", default-features = false }
+wasm-encoder = { version = "0.264", features = ["wasmparser"] }
+wasmparser = "0.264"
 walrus = "0.29.0"
 indexmap = "2"
 tempfile = "3"
